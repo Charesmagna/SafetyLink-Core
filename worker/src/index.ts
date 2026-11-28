@@ -501,7 +501,7 @@ const dl = (key: string, file: string, fallbackKey?: string) => async (c: any) =
   if (!obj) return c.json({ error: 'Not published yet' }, 404);
   return new Response(obj.body, { headers: { 'Content-Type': 'application/vnd.android.package-archive', 'Content-Disposition': `attachment; filename="${file}"`, 'Content-Length': String(obj.size), 'Cache-Control': 'no-cache' } });
 };
-app.get('/download/beta/safetylink.apk', dl('safetylink-beta-latest.apk', 'SafetyLink-Beta-v1.1.1218.apk', 'safetylink-latest.apk'));
+app.get('/download/beta/safetylink.apk', dl('safetylink-beta-latest.apk', 'SafetyLink-Beta.apk', 'safetylink-latest.apk'));
 app.get('/download/v1/safetylink.apk', dl('safetylink-latest.apk', 'SafetyLink-v1.apk', 'safetylink-v1-latest.apk'));
 
 app.get('/download/safetylink.apk', async (c) => {
@@ -517,7 +517,7 @@ app.get('/download/safetylink.apk', async (c) => {
   });
 });
 
-// SafetyLink Beta APK compatibility alias (Internal testing track starting from v1.1.1218+)
+// SafetyLink Beta APK compatibility alias (Internal testing track)
 app.get('/download/v2/safetylink.apk', async (c) => {
   const obj: any =
     (await (c.env as any).RELEASES?.get('safetylink-beta-latest.apk')) ||
@@ -527,7 +527,7 @@ app.get('/download/v2/safetylink.apk', async (c) => {
   return new Response(obj.body, {
     headers: {
       'Content-Type': 'application/vnd.android.package-archive',
-      'Content-Disposition': 'attachment; filename="SafetyLink-Beta-v1.1.1218.apk"',
+      'Content-Disposition': 'attachment; filename="SafetyLink-Beta.apk"',
       'Content-Length': String(obj.size),
       'Cache-Control': 'no-cache',
     },
@@ -535,18 +535,21 @@ app.get('/download/v2/safetylink.apk', async (c) => {
 });
 
 app.get('/api/app/latest', async (c) => {
-  const obj: any =
-    (await (c.env as any).RELEASES?.get('versions/index.json')) ||
-    (await (c.env as any).RELEASES?.get('versions-beta/index.json'));
-  const list = obj ? await obj.json().catch(() => []) : [];
-  const latest = Array.isArray(list) && list.length > 0 ? list[0] : null;
+  const [v1Obj, betaObj]: any[] = await Promise.all([
+    (c.env as any).RELEASES?.get('versions/index.json'),
+    (c.env as any).RELEASES?.get('versions-beta/index.json'),
+  ]);
+  const v1List = v1Obj ? await v1Obj.json().catch(() => []) : [];
+  const betaList = betaObj ? await betaObj.json().catch(() => []) : [];
+  const latest = Array.isArray(v1List) && v1List.length > 0 ? v1List[0] : (Array.isArray(betaList) && betaList.length > 0 ? betaList[0] : null);
+  const latestBeta = Array.isArray(betaList) && betaList.length > 0 ? betaList[0] : latest;
   return c.json({
     version: latest?.version || '1.1',
     channel: 'v1-stable',
     apkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/v1/safetylink.apk',
     downloadUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk',
     betaApkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/beta/safetylink.apk',
-    betaVersion: '1.1.1218',
+    betaVersion: latestBeta?.version || latest?.version || '1.1',
     notes: 'SafetyLink Version 1 — Official Stable Release (All promoted features included)',
     date: latest?.date || new Date().toISOString()
   });

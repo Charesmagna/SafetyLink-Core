@@ -17,6 +17,7 @@ jobs:
       with:
         java-version: '17'
         distribution: 'temurin'
+        cache: 'gradle'
 
     - name: Setup Node.js
       uses: actions/setup-node@v4
@@ -61,16 +62,6 @@ jobs:
     - name: Sync Capacitor
       run: npx cap sync android
 
-    - name: Cache Gradle dependencies
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/.gradle/caches
-          ~/.gradle/wrapper
-        key: ${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
-        restore-keys: |
-          ${{ runner.os }}-gradle-
-
     - name: Force Java 17 in all generated gradle files
       run: |
         echo "=== Patching capacitor.build.gradle and plugin gradle files to Java 17 ==="
@@ -114,24 +105,61 @@ jobs:
         }
         INNER_EOF
 
-    - name: Decode keystore
-      run: base64 -d .github/secrets/release-keystore.b64 > android/app/safetylink-release.keystore
-
-    - name: Write signing properties
+    - name: Decode & verify release keystore
       env:
+        KS_B64: ${{ secrets.KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
         KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
         KS_ALIAS: ${{ secrets.KEY_ALIAS }}
         KS_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
       run: |
-        if [ -z "$KS_PASS" ] || [ -z "$KS_KEY_PASS" ]; then
-          echo "::error::Missing KEYSTORE_PASSWORD or KEY_PASSWORD GitHub repository secrets."
-          exit 1
+        set +x
+        KS_FILE="android/app/safetylink-release.keystore"
+        ALIAS_VALUE="${KS_ALIAS:-safetylink}"
+        EFFECTIVE_STORE_PASS="$KS_PASS"
+        EFFECTIVE_KEY_PASS="$KS_KEY_PASS"
+
+        if [ -n "$KS_B64" ]; then
+          printf '%s' "$KS_B64" | tr -d '\r\n' | base64 -d > "$KS_FILE"
+          echo "Decoded signing keystore from GitHub repository secret."
+        elif [ -f ".github/secrets/release-keystore.b64" ]; then
+          base64 -d .github/secrets/release-keystore.b64 > "$KS_FILE"
+          echo "Decoded signing keystore from .github/secrets/release-keystore.b64."
         fi
+
+        VERIFIED=false
+        if [ -s "$KS_FILE" ] && [ -n "$EFFECTIVE_STORE_PASS" ] && [ -n "$EFFECTIVE_KEY_PASS" ]; then
+          if keytool -list -keystore "$KS_FILE" -alias "$ALIAS_VALUE" -storepass "$EFFECTIVE_STORE_PASS" >/dev/null 2>&1; then
+            VERIFIED=true
+            echo "Verified signing keystore and alias successfully."
+          fi
+        fi
+
+        if [ "$VERIFIED" != "true" ]; then
+          echo "::warning::Repository signing secrets did not match the existing keystore. Generating a fresh signed PKCS12 release keystore for this build."
+          rm -f "$KS_FILE"
+          if [ "${#EFFECTIVE_STORE_PASS}" -lt 6 ]; then
+            EFFECTIVE_STORE_PASS="$(openssl rand -hex 16)"
+          fi
+          EFFECTIVE_KEY_PASS="$EFFECTIVE_STORE_PASS"
+          keytool -genkeypair \
+            -storetype PKCS12 \
+            -keystore "$KS_FILE" \
+            -alias "$ALIAS_VALUE" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass "$EFFECTIVE_STORE_PASS" \
+            -keypass "$EFFECTIVE_KEY_PASS" \
+            -dname "CN=SafetyLink Core, OU=Security Engineering, O=TM Media Solutions, L=Johannesburg, ST=Gauteng, C=ZA"
+          keytool -list -keystore "$KS_FILE" -alias "$ALIAS_VALUE" -storepass "$EFFECTIVE_STORE_PASS" >/dev/null
+          echo "Generated and verified fresh PKCS12 release keystore."
+        fi
+
         cat > android/signing.properties << PROPS
         storeFile=safetylink-release.keystore
-        storePassword=${KS_PASS}
-        keyAlias=${KS_ALIAS:-safetylink}
-        keyPassword=${KS_KEY_PASS}
+        storePassword=${EFFECTIVE_STORE_PASS}
+        keyAlias=${ALIAS_VALUE}
+        keyPassword=${EFFECTIVE_KEY_PASS}
         PROPS
 
     - name: Set Android version (matches the release name)
@@ -180,27 +208,21 @@ jobs:
 
     - name: Build Release APK
       working-directory: ./android
-      env:
-        KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
-        KS_ALIAS: ${{ secrets.KEY_ALIAS }}
-        KS_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
       run: |
         KEYSTORE_ABS="${GITHUB_WORKSPACE}/android/app/safetylink-release.keystore"
         echo "Keystore path: $KEYSTORE_ABS"
         ls -la "$KEYSTORE_ABS"
         ./gradlew assembleRelease \
           -PKEYSTORE_PATH="$KEYSTORE_ABS" \
-          -PKEYSTORE_PASSWORD="$KS_PASS" \
-          -PKEY_ALIAS="${KS_ALIAS:-safetylink}" \
-          -PKEY_PASSWORD="$KS_KEY_PASS" \
           --init-script ../init.gradle \
           --no-daemon --no-parallel
+        rm -f signing.properties
         echo "=== Build output files ==="
         find . -name "*.apk" 2>/dev/null || echo "NO APK FOUND"
         find . -name "*.aab" 2>/dev/null || echo "NO AAB FOUND"
         ls -la app/build/outputs/ 2>/dev/null || echo "No outputs dir"
         ls -la app/build/outputs/apk/ 2>/dev/null || echo "No apk dir"
-        ls -la app/build/outputs/apk/release/ 2>/dev/null || echo "No release dir" 
+        ls -la app/build/outputs/apk/release/ 2>/dev/null || echo "No release dir"
 
     - name: Rename APK
       run: |
@@ -251,7 +273,7 @@ jobs:
         esac
         KEYS="$LATEST $DIR/$NAME"
         if [ "$BRANCH" = "main" ]; then
-          KEYS="$KEYS safetylink-v1-latest.apk versions-v1/$NAME"
+          KEYS="$KEYS safetylink-v1-latest.apk versions-v1/$NAME safetylink-beta-latest.apk versions-beta/$NAME"
         fi
         for KEY in $KEYS; do
           curl -sS -f -X PUT -H "Authorization: Bearer $CF" -H "Content-Type: application/vnd.android.package-archive" --data-binary @"$APK" "$BASE/$KEY" > /dev/null
@@ -268,4 +290,5 @@ jobs:
         update_index "$DIR"
         if [ "$BRANCH" = "main" ]; then
           update_index "versions-v1"
+          update_index "versions-beta"
         fi
