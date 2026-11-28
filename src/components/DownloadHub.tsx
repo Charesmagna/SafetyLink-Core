@@ -6,9 +6,7 @@ interface Props { onClose: () => void; }
 export const DownloadHub: React.FC<Props> = ({ onClose }) => {
   const channels = useReleaseChannels();
   const stableTag = channels.stable.version;
-  const stableBuild = channels.stable.buildNumber ? `Build #${channels.stable.buildNumber}` : 'main';
   const testingTag = channels.testing.version;
-  const testingBuild = channels.testing.buildNumber ? `Build #${channels.testing.buildNumber}` : 'beta';
 
   return (
     <div className="fixed inset-0 z-[9999999] flex items-center justify-center bg-black/95 backdrop-blur-sm p-4 pointer-events-auto">
@@ -24,19 +22,19 @@ export const DownloadHub: React.FC<Props> = ({ onClose }) => {
             <div className="inline-flex items-center justify-center w-12 h-12 rounded-full bg-emerald-500/10 text-emerald-400 mb-3 border border-emerald-500/30 p-2">
               <img src="/logos/Safety_Link_Logo_Transparent.png" alt="SafetyLink" className="w-full h-full object-contain" />
             </div>
-            <h2 className="text-lg font-black text-white tracking-wide uppercase font-mono">SafetyLink APK · v1</h2>
+            <h2 className="text-lg font-black text-white tracking-wide uppercase font-mono">SafetyLink APK</h2>
             <p className="text-emerald-400 font-mono text-xs mt-1">
-              Official Stable (main) · {stableTag} · {stableBuild}
+              {stableTag} · Android 8.0+
             </p>
           </div>
 
           <div className="space-y-3">
             <a
               href={channels.stable.apkUrl}
-              download={`SafetyLink-v1-${stableTag}.apk`}
+              download={`SafetyLink-${stableTag}.apk`}
               className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-emerald-600 to-emerald-700 hover:from-emerald-500 hover:to-emerald-600 text-white px-4 py-3.5 rounded-xl font-bold font-mono uppercase tracking-wider text-xs transition-all shadow-lg"
             >
-              🛡️ Download Stable v1 ({stableTag})
+              🛡️ Download SafetyLink APK ({stableTag})
             </a>
 
             <a
@@ -57,22 +55,20 @@ export const DownloadHub: React.FC<Props> = ({ onClose }) => {
               🌐 Open Web App (PWA)
             </a>
 
-            <details className="rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-[10px] font-mono text-slate-400">
+            <details className="rounded-lg border border-slate-800/80 bg-slate-900/40 px-3 py-2 text-[10px] font-mono text-slate-500">
               <summary className="cursor-pointer select-none hover:text-slate-300">
-                Testing Track · {testingTag} ({testingBuild}) · Testers Only
+                SafetyLink Beta ({testingTag}) · For testing
               </summary>
               <div className="mt-2 pt-2 border-t border-slate-800 space-y-1.5">
-                <p className="text-[10px] text-amber-400/90 leading-relaxed">
-                  {channels.sameBuildAsTesting
-                    ? `Currently on the same GitHub build (${stableTag}) as Stable v1 after a fresh push to main.`
-                    : `Testing track (${testingTag}) trials changes ahead of Stable v1 (${stableTag}).`}
+                <p className="text-[10px] text-slate-400 leading-relaxed">
+                  For testing upcoming updates. Everyday users should install SafetyLink APK above.
                 </p>
                 <a
                   href={channels.testing.apkUrl}
-                  download={`SafetyLink-Testing-${testingTag}.apk`}
+                  download={`SafetyLink-Beta-${testingTag}.apk`}
                   className="inline-block underline text-slate-400 hover:text-white"
                 >
-                  Download Testing APK ({testingTag})
+                  Download Beta ({testingTag})
                 </a>
               </div>
             </details>

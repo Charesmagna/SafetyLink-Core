@@ -48,7 +48,7 @@ export function DownloadPage({ onLogin }: Props) {
               const isBetaTag = /beta|exp|v2/i.test(rawTag) || /beta|experimental/i.test(String(r.name || ''));
               const cleanName = isBetaTag
                 ? `SafetyLink Beta (${rawTag})`
-                : `SafetyLink APK · Version 1 (${rawTag})`;
+                : `SafetyLink APK (${rawTag})`;
               qualified.push({
                 version: rawTag,
                 name: cleanName,
@@ -68,11 +68,11 @@ export function DownloadPage({ onLogin }: Props) {
             setLatestRelease(qualified[0]);
           } else {
             const fallback: ReleaseItem = {
-              version: 'v1.1.1000+',
-              name: 'SafetyLink APK (Version 1 · Official Signed)',
+              version: 'v1.1.1222',
+              name: 'SafetyLink APK',
               publishedAt: 'Verified Release',
               sizeMb: '105.4',
-              apkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/v1/safetylink.apk',
+              apkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk',
               isLatest: true,
             };
             setReleases([fallback]);
@@ -99,9 +99,7 @@ export function DownloadPage({ onLogin }: Props) {
   const betaApkUrl = channels.testing.apkUrl;
   const desktopExeUrl = latestRelease?.exeUrl || channels.desktopExe.url;
   const stableTag = channels.stable.version;
-  const stableBuildLabel = channels.stable.buildNumber ? `Build #${channels.stable.buildNumber}` : 'main';
   const testingTag = channels.testing.version;
-  const testingBuildLabel = channels.testing.buildNumber ? `Build #${channels.testing.buildNumber}` : 'beta';
 
   return (
     <div className="min-h-screen bg-white dark:bg-[#071124] text-slate-900 dark:text-slate-100 transition-colors">
@@ -116,14 +114,14 @@ export function DownloadPage({ onLogin }: Props) {
                 className="h-10 w-auto object-contain drop-shadow-[0_4px_12px_rgba(16,185,129,0.3)]"
               />
               <span className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
-                Official Download Hub · Version 1 Stable ({stableTag} · {stableBuildLabel})
+                Download Hub · {stableTag}
               </span>
             </div>
             <h1 className="font-display text-3xl sm:text-5xl font-extrabold tracking-tight text-slate-900 dark:text-white leading-tight mb-4">
               Deploy SafetyLink across Android, Windows &amp; Web.
             </h1>
             <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300 max-w-2xl leading-relaxed">
-              Download SafetyLink APK — our official Version 1 production-signed Android release packed with every tested emergency feature — alongside Windows Control Desk EXE and the instant Web App.
+              Download SafetyLink APK for Android alongside Windows Control Desk EXE and the instant Web App.
             </p>
           </div>
           <div className="lg:col-span-5">
@@ -142,7 +140,7 @@ export function DownloadPage({ onLogin }: Props) {
               <div className="pointer-events-none absolute top-3 left-3 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/80 backdrop-blur-md border border-emerald-400/35">
                 <img src={ASSETS.logo} alt="SafetyLink" className="h-4 w-auto object-contain" />
                 <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-emerald-300">
-                  VERSION 1 LIVE ACTION
+                  SAFETYLINK LIVE
                 </span>
               </div>
               <div className="pointer-events-none absolute bottom-3 left-3 right-3 text-xs font-semibold text-white">
@@ -174,25 +172,25 @@ export function DownloadPage({ onLogin }: Props) {
                     <Smartphone size={24} />
                   </div>
                   <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300 font-mono">
-                    RECOMMENDED · VERSION 1 STABLE (MAIN)
+                    ANDROID APP
                   </span>
                 </div>
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="font-display text-2xl font-extrabold text-slate-900 dark:text-white">
-                      SafetyLink APK — Version 1
+                      SafetyLink APK
                     </h3>
                     <span className="px-2.5 py-0.5 rounded-md bg-emerald-600/15 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 font-mono text-xs font-bold">
-                      {stableTag} · {stableBuildLabel}
+                      {stableTag}
                     </span>
                   </div>
                   <p className="text-xs font-mono text-emerald-700 dark:text-emerald-400 mt-1">
-                    Latest Production-Signed Release ({stableTag} · {stableBuildLabel}) · All Verified Features Shipped
+                    Signed Android Release · {stableTag}
                   </p>
                 </div>
 
                 <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Our official Version 1 consumer &amp; responder Android app. Includes every promoted upgrade thoroughly tested for daily protection:
+                  Our official consumer &amp; responder Android app for daily protection:
                 </p>
                 <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-700 dark:text-slate-200">
                   {[
@@ -213,14 +211,14 @@ export function DownloadPage({ onLogin }: Props) {
               <div className="space-y-2">
                 <a
                   href={v1ApkUrl}
-                  download={`SafetyLink-v1-${stableTag}.apk`}
+                  download={`SafetyLink-${stableTag}.apk`}
                   className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-sm font-extrabold flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/25 no-underline transition-all"
                 >
                   <Download size={17} />
-                  <span>Download Stable v1 APK ({stableTag})</span>
+                  <span>Download SafetyLink APK ({stableTag})</span>
                 </a>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center font-mono">
-                  Version 1 Official Stable · {stableTag} ({stableBuildLabel}) · Android 8.0+ · Signed Production Build
+                  SafetyLink APK · {stableTag} · Android 8.0+ · Signed Build
                 </p>
               </div>
             </div>
@@ -293,35 +291,27 @@ export function DownloadPage({ onLogin }: Props) {
             </div>
           </div>
 
-          {/* ── DEMOTED SAFETYLINK TEST / BETA DISCLOSURE WITH LIVE VERSION COMPARISON ── */}
-          <details className="mt-7 rounded-xl border border-slate-200/80 dark:border-slate-800/90 bg-slate-100/70 dark:bg-slate-900/45 px-4 py-3 text-slate-600 dark:text-slate-400">
-            <summary className="cursor-pointer select-none flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300">
+          {/* ── SUBTLE BETA TESTING SECTION (DOWNLOAD HUB ONLY) ── */}
+          <details className="mt-6 rounded-xl border border-slate-200/70 dark:border-slate-800/80 bg-slate-100/50 dark:bg-slate-900/35 px-4 py-2.5 text-slate-500 dark:text-slate-400">
+            <summary className="cursor-pointer select-none flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300">
               <span className="inline-flex items-center gap-2">
-                <AlertTriangle size={13} className="text-amber-600/80 dark:text-amber-500/80 shrink-0" />
-                <span>
-                  Testing Track — SafetyLink Beta ({testingTag} · {testingBuildLabel})
-                  {channels.sameBuildAsTesting
-                    ? ` · Currently matching Stable v1 (${stableTag} — fresh push)`
-                    : ` · Stable v1 is on ${stableTag} (${stableBuildLabel})`}
-                </span>
+                <AlertTriangle size={13} className="text-slate-400 dark:text-slate-500 shrink-0" />
+                <span>SafetyLink Beta ({testingTag})</span>
               </span>
               <span className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
-                Testers Only
+                For Testing
               </span>
             </summary>
-            <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed max-w-2xl">
-                <strong className="text-amber-700 dark:text-amber-400">Testing Channel ({testingTag} · {testingBuildLabel}):</strong>{' '}
-                {channels.sameBuildAsTesting
-                  ? `Both Testing and Stable v1 currently point to GitHub build ${stableTag} (${stableBuildLabel}) because the latest main push has just been published. Everyday users should still install Official Stable v1 above.`
-                  : `Testing is currently on ${testingTag} (${testingBuildLabel}) ahead of Official Stable v1 (${stableTag} · ${stableBuildLabel}). For verified daily emergency protection, install Official Stable v1 above.`}
+            <div className="mt-3 pt-3 border-t border-slate-200/80 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed max-w-2xl">
+                Notice: This beta build is for testing upcoming changes and may be less reliable than the main release. For everyday use, install <strong className="text-slate-700 dark:text-slate-200">SafetyLink APK</strong> above.
               </p>
               <a
                 href={betaApkUrl}
-                download={`SafetyLink-Testing-${testingTag}.apk`}
-                className="shrink-0 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 text-[11px] font-mono no-underline text-center transition-colors"
+                download={`SafetyLink-Beta-${testingTag}.apk`}
+                className="shrink-0 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white text-[11px] font-mono no-underline text-center transition-colors"
               >
-                Download Testing APK ({testingTag})
+                Download Beta ({testingTag})
               </a>
             </div>
           </details>
@@ -387,7 +377,7 @@ export function DownloadPage({ onLogin }: Props) {
                         </span>
                         {rel.isLatest && (
                           <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-emerald-600 text-white">
-                            Official Stable
+                            Latest
                           </span>
                         )}
                       </div>
@@ -428,7 +418,7 @@ export function DownloadPage({ onLogin }: Props) {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
             {[
-              { step: '01', title: 'Download SafetyLink APK', desc: 'Tap "Download SafetyLink APK" (Version 1) above on your Android smartphone.' },
+              { step: '01', title: 'Download SafetyLink APK', desc: 'Tap "Download SafetyLink APK" above on your Android smartphone.' },
               { step: '02', title: 'Allow Unknown Apps', desc: 'If prompted by Chrome or Files, enable "Allow from this source".' },
               { step: '03', title: 'Tap Install', desc: 'Open the downloaded package and tap Install to complete setup.' },
               { step: '04', title: 'Grant Permissions', desc: 'Allow Location, Bluetooth, SMS, and Phone permissions for reliable emergency dispatch.' },

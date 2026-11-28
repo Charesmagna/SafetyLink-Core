@@ -45,31 +45,31 @@ const DEFAULT_CHANNELS: ReleaseChannelsData = {
   syncedAt: '',
   stable: {
     channel: 'v1',
-    label: 'Version 1 — Official Stable (main)',
+    label: 'SafetyLink APK',
     version: 'v1.1.1222',
     buildNumber: 1222,
-    apkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/v1/safetylink.apk',
+    apkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk',
     githubAssetUrl: 'https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.1222/SafetyLink-v1.1.1222-Signed.apk',
-    sizeMb: 96,
+    sizeMb: 105.4,
     publishedAt: '2026-11-27T14:14:16Z',
     branch: 'main',
   },
   testing: {
     channel: 'beta',
-    label: 'Testing / Beta Track',
-    version: 'v1.1.1222',
-    buildNumber: 1222,
+    label: 'SafetyLink Beta',
+    version: 'v1.1.1207',
+    buildNumber: 1207,
     apkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/beta/safetylink.apk',
-    githubAssetUrl: 'https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.1222/SafetyLink-v1.1.1222-Signed.apk',
-    publishedAt: '2026-11-27T14:14:16Z',
+    githubAssetUrl: 'https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.1207/SafetyLink-v1.1.1207-Signed.apk',
+    publishedAt: '2026-11-18T19:48:21Z',
   },
-  sameBuildAsTesting: true,
+  sameBuildAsTesting: false,
   testingAhead: false,
-  parityNotice: 'Same build as Testing (v1.1.1222 · Build #1222) — fresh push to main, testing in progress',
+  parityNotice: 'SafetyLink APK v1.1.1222',
   desktopExe: {
-    version: 'v1.1.740',
-    buildNumber: 740,
-    url: 'https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.740/SafetyLink.Setup.1.1.740.exe',
+    version: 'v1.1.750',
+    buildNumber: 750,
+    url: 'https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.750/SafetyLink.Setup.1.1.750.exe',
   },
   recentReleases: [],
 };
@@ -112,7 +112,7 @@ async function fetchReleaseChannels(): Promise<ReleaseChannelsData> {
     // Fallback to direct public endpoints (e.g. static Pages / APK webview)
   }
 
-  // 2. Fallback: fetch GitHub Releases + Worker versions directly
+  // 2. Fallback: fetch GitHub Releases + Worker /api/app/latest directly
   const next: ReleaseChannelsData = {
     ...DEFAULT_CHANNELS,
     loading: false,
@@ -124,14 +124,15 @@ async function fetchReleaseChannels(): Promise<ReleaseChannelsData> {
       headers: { Accept: 'application/vnd.github+json' },
       signal: AbortSignal.timeout(7000),
     }).then((r) => (r.ok ? r.json() : null)),
-    fetch('https://safetylink-api.tshilidzi-mukwevho54.workers.dev/api/app/versions', {
+    fetch('https://safetylink-api.tshilidzi-mukwevho54.workers.dev/api/app/latest', {
       signal: AbortSignal.timeout(5000),
     }).then((r) => (r.ok ? r.json() : null)),
   ]);
 
+  let foundGhTesting = false;
+
   if (ghRes.status === 'fulfilled' && Array.isArray(ghRes.value)) {
     let foundStable = false;
-    let foundTesting = false;
     let foundExe = false;
     const recent: ReleaseHistoryItem[] = [];
 
@@ -153,7 +154,7 @@ async function fetchReleaseChannels(): Promise<ReleaseChannelsData> {
         recent.push({
           tag,
           buildNumber,
-          channel: isPre ? 'testing' : 'stable',
+          channel: isPre ? 'beta' : 'official',
           publishedAt: String(rel.published_at || ''),
           sizeMb,
           apkUrl: String(apk.browser_download_url),
@@ -170,8 +171,8 @@ async function fetchReleaseChannels(): Promise<ReleaseChannelsData> {
             publishedAt: String(rel.published_at || next.stable.publishedAt),
           };
         }
-        if (!foundTesting && (isPre || !foundStable)) {
-          foundTesting = true;
+        if (isPre && !foundGhTesting) {
+          foundGhTesting = true;
           next.testing = {
             ...next.testing,
             version: tag,
@@ -182,34 +183,37 @@ async function fetchReleaseChannels(): Promise<ReleaseChannelsData> {
         }
       }
     }
-    if (!foundTesting) {
-      next.testing = {
-        ...next.testing,
-        version: next.stable.version,
-        buildNumber: next.stable.buildNumber,
-        githubAssetUrl: next.stable.githubAssetUrl,
-        publishedAt: next.stable.publishedAt,
-      };
-    }
     next.recentReleases = recent.slice(0, 6);
   }
 
+  let hasWorkerBeta = false;
   if (wvRes.status === 'fulfilled' && wvRes.value && typeof wvRes.value === 'object') {
     const wv = wvRes.value as any;
-    if (wv?.v1?.version) {
-      const tag = normTag(wv.v1.version, next.stable.version);
+    const workerOfficial = wv?.version || wv?.v1?.version;
+    if (workerOfficial) {
+      const tag = normTag(workerOfficial, next.stable.version);
       const b = extractBuild(tag) || 0;
       if (b >= (next.stable.buildNumber || 0)) {
-        next.stable = { ...next.stable, version: tag, buildNumber: b };
+        next.stable = { ...next.stable, version: tag, buildNumber: b, publishedAt: String(wv?.date || next.stable.publishedAt) };
       }
     }
-    if (wv?.beta?.version) {
-      const tag = normTag(wv.beta.version, next.testing.version);
-      const b = extractBuild(tag) || 0;
-      if (b >= (next.testing.buildNumber || 0)) {
-        next.testing = { ...next.testing, version: tag, buildNumber: b };
-      }
+    const workerBeta = wv?.betaVersion || wv?.beta?.version;
+    if (workerBeta) {
+      hasWorkerBeta = true;
+      const tag = normTag(workerBeta, next.testing.version);
+      const b = extractBuild(tag);
+      next.testing = { ...next.testing, version: tag, buildNumber: b };
     }
+  }
+
+  if (!hasWorkerBeta && !foundGhTesting) {
+    next.testing = {
+      ...next.testing,
+      version: next.stable.version,
+      buildNumber: next.stable.buildNumber,
+      githubAssetUrl: next.stable.githubAssetUrl,
+      publishedAt: next.stable.publishedAt,
+    };
   }
 
   const same =
@@ -227,10 +231,10 @@ async function fetchReleaseChannels(): Promise<ReleaseChannelsData> {
   next.sameBuildAsTesting = same;
   next.testingAhead = ahead;
   next.parityNotice = same
-    ? `Same build as Testing (${next.stable.version}${next.stable.buildNumber ? ` · Build #${next.stable.buildNumber}` : ''}) — fresh push to main, testing in progress`
+    ? `SafetyLink APK ${next.stable.version}`
     : ahead
-      ? `Verified Stable on ${next.stable.version} (Build #${next.stable.buildNumber}) · Testing ahead on ${next.testing.version} (Build #${next.testing.buildNumber})`
-      : `Official Stable Release ${next.stable.version}${next.stable.buildNumber ? ` (Build #${next.stable.buildNumber})` : ''} from main`;
+      ? `SafetyLink APK ${next.stable.version} · Beta ${next.testing.version}`
+      : `SafetyLink APK ${next.stable.version}`;
 
   return next;
 }

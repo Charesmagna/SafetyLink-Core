@@ -439,7 +439,7 @@ app.use(cors({
     // Read local public/version.json as baseline fallback
     let localVersion = "v1.1.1222";
     let localBuildTime = new Date().toISOString();
-    let localApkUrl = "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/v1/safetylink.apk";
+    let localApkUrl = "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk";
     try {
       const vf = path.join(process.cwd(), "public", "version.json");
       if (fs.existsSync(vf)) {
@@ -451,13 +451,13 @@ app.use(cors({
 
     let stableTag = localVersion;
     let stablePublishedAt = localBuildTime;
-    let stableSizeMb = 96;
+    let stableSizeMb = 105.4;
     let stableGithubUrl = `https://github.com/Charesmagna/SafetyLink-Core/releases/download/${localVersion}/SafetyLink-${localVersion}-Signed.apk`;
-    let testingTag = localVersion;
+    let testingTag = "v1.1.1207";
     let testingPublishedAt = localBuildTime;
     let testingGithubUrl = stableGithubUrl;
-    let exeTag = "v1.1.740";
-    let exeUrl = "https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.740/SafetyLink.Setup.1.1.740.exe";
+    let exeTag = "v1.1.750";
+    let exeUrl = "https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.750/SafetyLink.Setup.1.1.750.exe";
     let recentReleases: Array<{ tag: string; buildNumber: number | null; channel: string; publishedAt: string; sizeMb: number | null; apkUrl: string; prerelease: boolean }> = [];
 
     const ghToken = String(process.env.GITHUB_TOKEN || process.env.GITHUB_PAT || "").trim();
@@ -472,15 +472,15 @@ app.use(cors({
         headers: ghHeaders,
         signal: AbortSignal.timeout(7000),
       }).then((r) => (r.ok ? r.json() : null)),
-      fetch("https://safetylink-api.tshilidzi-mukwevho54.workers.dev/api/app/versions", {
+      fetch("https://safetylink-api.tshilidzi-mukwevho54.workers.dev/api/app/latest", {
         signal: AbortSignal.timeout(5000),
       }).then((r) => (r.ok ? r.json() : null)),
     ]);
 
+    let foundGhTesting = false;
     if (ghResult.status === "fulfilled" && Array.isArray(ghResult.value)) {
       const releases = ghResult.value as any[];
       let foundStable = false;
-      let foundTesting = false;
       let foundExe = false;
 
       for (const rel of releases) {
@@ -507,7 +507,7 @@ app.use(cors({
           recentReleases.push({
             tag,
             buildNumber,
-            channel: isPre ? "testing" : "stable",
+            channel: isPre ? "beta" : "official",
             publishedAt: String(rel.published_at || rel.created_at || ""),
             sizeMb,
             apkUrl: String(apk.browser_download_url),
@@ -521,41 +521,41 @@ app.use(cors({
             if (sizeMb) stableSizeMb = sizeMb;
             stableGithubUrl = String(apk.browser_download_url);
           }
-          if (!foundTesting && (isPre || !foundStable)) {
-            foundTesting = true;
+          if (isPre && !foundGhTesting) {
+            foundGhTesting = true;
             testingTag = tag;
             testingPublishedAt = String(rel.published_at || testingPublishedAt);
             testingGithubUrl = String(apk.browser_download_url);
           }
         }
       }
-      if (!foundTesting) {
-        testingTag = stableTag;
-        testingPublishedAt = stablePublishedAt;
-        testingGithubUrl = stableGithubUrl;
-      }
     }
 
+    let hasWorkerBeta = false;
     if (workerResult.status === "fulfilled" && workerResult.value && typeof workerResult.value === "object") {
       const wv = workerResult.value as any;
-      if (wv?.v1?.version) {
-        const wStable = normalizeTag(wv.v1.version, stableTag);
+      const workerOfficial = wv?.version || wv?.v1?.version;
+      if (workerOfficial) {
+        const wStable = normalizeTag(workerOfficial, stableTag);
         const wBuild = extractBuildCode(wStable) || 0;
         const gBuild = extractBuildCode(stableTag) || 0;
         if (wBuild >= gBuild) {
           stableTag = wStable;
-          if (wv.v1.updatedAt) stablePublishedAt = String(wv.v1.updatedAt);
+          if (wv.date || wv.v1?.updatedAt) stablePublishedAt = String(wv.date || wv.v1.updatedAt);
         }
       }
-      if (wv?.beta?.version) {
-        const wBeta = normalizeTag(wv.beta.version, testingTag);
-        const wbBuild = extractBuildCode(wBeta) || 0;
-        const tbBuild = extractBuildCode(testingTag) || 0;
-        if (wbBuild >= tbBuild) {
-          testingTag = wBeta;
-          if (wv.beta.updatedAt) testingPublishedAt = String(wv.beta.updatedAt);
-        }
+      const workerBeta = wv?.betaVersion || wv?.beta?.version;
+      if (workerBeta) {
+        hasWorkerBeta = true;
+        testingTag = normalizeTag(workerBeta, testingTag);
+        if (wv.beta?.updatedAt) testingPublishedAt = String(wv.beta.updatedAt);
       }
+    }
+
+    if (!hasWorkerBeta && !foundGhTesting) {
+      testingTag = stableTag;
+      testingPublishedAt = stablePublishedAt;
+      testingGithubUrl = stableGithubUrl;
     }
 
     const stableBuild = extractBuildCode(stableTag);
@@ -571,17 +571,17 @@ app.use(cors({
       testingBuild > stableBuild;
 
     const parityNotice = sameBuildAsTesting
-      ? `Same build as Testing (${stableTag}${stableBuild ? ` · Build #${stableBuild}` : ""}) — fresh push to main, testing in progress`
+      ? `SafetyLink APK ${stableTag}`
       : testingAhead
-        ? `Verified Stable on ${stableTag} (Build #${stableBuild}) · Testing track ahead on ${testingTag} (Build #${testingBuild})`
-        : `Official Stable Release ${stableTag}${stableBuild ? ` (Build #${stableBuild})` : ""} from main`;
+        ? `SafetyLink APK ${stableTag} · Beta ${testingTag}`
+        : `SafetyLink APK ${stableTag}`;
 
     const payload = {
       ok: true,
       syncedAt: new Date().toISOString(),
       stable: {
         channel: "v1",
-        label: "Version 1 — Official Stable (main)",
+        label: "SafetyLink APK",
         version: stableTag,
         buildNumber: stableBuild,
         apkUrl: localApkUrl,
@@ -592,7 +592,7 @@ app.use(cors({
       },
       testing: {
         channel: "beta",
-        label: "Testing / Beta Track",
+        label: "SafetyLink Beta",
         version: testingTag,
         buildNumber: testingBuild,
         apkUrl: "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/beta/safetylink.apk",
@@ -3735,12 +3735,14 @@ Rules:
           );
         }
 
-        const isOrgAdminIntent = !normUsername ||
+        const isOrgAdminIntent = Boolean(org) && (
+          !normUsername ||
           normUsername === 'admin' ||
           (org.org_code && org.org_code.toLowerCase() === normUsername) ||
           (org.org_name && org.org_name.toLowerCase() === normUsername) ||
           (org.name && org.name.toLowerCase() === normUsername) ||
-          (org.contact_email && org.contact_email.toLowerCase() === normUsername);
+          (org.contact_email && org.contact_email.toLowerCase() === normUsername)
+        );
 
         if (org && isOrgAdminIntent) {
           if (!org.admin_password_hash || !verifyPasswordHash(pass, String(org.admin_password_hash))) {
@@ -3785,7 +3787,7 @@ Rules:
 
       try {
         const userRes = await db.execute({
-          sql: "SELECT * FROM users WHERE name = ? OR phone = ? OR id = ?",
+          sql: "SELECT * FROM users WHERE LOWER(name) = LOWER(?) OR phone = ? OR id = ?",
           args: [username || '', username || '', username || '']
         });
         if (userRes.rows.length > 0) {
@@ -3822,8 +3824,9 @@ Rules:
             id: matchedUser.id,
             username: matchedUser.username || matchedUser.name,
             fullName: matchedUser.fullName || matchedUser.name,
-            phone: matchedUser.phone,
-            email: matchedUser.email,
+            phone: matchedUser.phone || '',
+            email: matchedUser.email || '',
+            avatarUrl: matchedUser.avatarUrl || '',
             role: matchedUser.role || 'Community Member',
             orgCode: matchedUser.org_code || ''
           },
@@ -3850,13 +3853,22 @@ Rules:
       if (pass.length < 4) {
         return res.status(400).json({ error: "Password of at least 4 characters is required." });
       }
-      const targetOrgCode = org_code || orgCode || '';
-      const finalName = fullName || name || username || 'New User';
-      const finalUsername = username || email?.split('@')[0] || finalName;
-      const finalPhone = phone || '';
-      const finalEmail = email || '';
-      const finalRole = role || (targetOrgCode ? 'Responder' : 'Community Member');
+      const targetOrgCode = String(org_code || orgCode || '').trim().toUpperCase();
+      const finalName = String(fullName || name || username || 'New User').trim();
+      const finalEmail = String(email || '').trim().toLowerCase();
+      const finalUsername = String(username || finalEmail.split('@')[0] || finalName).trim();
+      const finalPhone = String(phone || '').trim();
+      const finalRole = String(role || (targetOrgCode ? 'Responder' : 'Community Member')).trim();
       const hash = hashPasswordSecure(pass);
+
+      const backupUsers = readPersistentJSON(USERS_BACKUP_FILE, []);
+      const conflict = backupUsers.find((u: any) =>
+        (u.username && String(u.username).toLowerCase() === finalUsername.toLowerCase()) ||
+        (finalEmail && u.email && String(u.email).toLowerCase() === finalEmail)
+      );
+      if (conflict) {
+        return res.status(409).json({ error: "Username or email is already registered. Please sign in." });
+      }
 
       let boundOrgId: any = null;
       if (targetOrgCode) {
@@ -3884,7 +3896,6 @@ Rules:
       }
 
       // Store ONLY hashed password (never plaintext) in persistent backup
-      const backupUsers = readPersistentJSON(USERS_BACKUP_FILE, []);
       const userRecord = {
         id: newUserId,
         username: finalUsername,
@@ -3922,6 +3933,126 @@ Rules:
 
   app.post("/api/register", handleRegister);
   app.post("/api/auth/register", handleRegister);
+  app.post("/api/auth/register-user", handleRegister);
+
+  // Verified Firebase Google Sign-In endpoint (verifies RS256 ID token against Google JWKS)
+  let cachedServerFirebaseJwks: { keys: any[]; expiresAt: number } | null = null;
+  app.post("/api/auth/google", async (req: any, res: any) => {
+    try {
+      const idToken = String(req.body?.idToken || '').trim();
+      if (!idToken) return res.status(400).json({ error: "Firebase ID token is required" });
+
+      const parts = idToken.split('.');
+      if (parts.length !== 3) return res.status(401).json({ error: "Malformed Google authentication token" });
+      const [headerB64, payloadB64, sigB64] = parts;
+      const decodeB64Url = (s: string) => Buffer.from(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4), 'base64');
+      let header: any;
+      let payload: any;
+      try {
+        header = JSON.parse(decodeB64Url(headerB64).toString('utf8'));
+        payload = JSON.parse(decodeB64Url(payloadB64).toString('utf8'));
+      } catch {
+        return res.status(401).json({ error: "Malformed Google authentication token" });
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      if (
+        header?.alg !== 'RS256' ||
+        !header?.kid ||
+        payload?.aud !== 'safetylink-99e56' ||
+        payload?.iss !== 'https://securetoken.google.com/safetylink-99e56' ||
+        typeof payload?.sub !== 'string' ||
+        !payload.sub.trim() ||
+        typeof payload?.exp !== 'number' ||
+        payload.exp <= nowSec
+      ) {
+        return res.status(401).json({ error: "Invalid or expired Google authentication token" });
+      }
+
+      if (!cachedServerFirebaseJwks || cachedServerFirebaseJwks.expiresAt <= Date.now()) {
+        const jwksRes = await fetch("https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com");
+        if (!jwksRes.ok) return res.status(502).json({ error: "Unable to verify Google signing keys" });
+        const jwksData: any = await jwksRes.json();
+        cachedServerFirebaseJwks = { keys: Array.isArray(jwksData?.keys) ? jwksData.keys : [], expiresAt: Date.now() + 3600_000 };
+      }
+      const jwk = cachedServerFirebaseJwks.keys.find((k: any) => k.kid === header.kid);
+      if (!jwk) return res.status(401).json({ error: "Unknown Google token signing key" });
+
+      const pubKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+      const verifiedSig = crypto.verify(
+        'RSA-SHA256',
+        Buffer.from(`${headerB64}.${payloadB64}`),
+        pubKey,
+        decodeB64Url(sigB64)
+      );
+      if (!verifiedSig) return res.status(401).json({ error: "Google token signature verification failed" });
+
+      const uid = String(payload.sub).trim();
+      const email = String(payload.email || '').trim().toLowerCase();
+      const fullName = String(payload.name || email.split('@')[0] || 'SafetyLink Member').trim();
+      const avatarUrl = String(payload.picture || '').trim();
+      const requestedPhone = String(req.body?.phone || '').trim();
+      const requestedOrgCode = String(req.body?.orgCode || req.body?.org_code || '').trim().toUpperCase();
+
+      const backupUsers = readPersistentJSON(USERS_BACKUP_FILE, []);
+      let existingIdx = backupUsers.findIndex((u: any) =>
+        u.google_uid === uid || u.id === uid || (email && u.email && String(u.email).toLowerCase() === email)
+      );
+
+      let record: any;
+      if (existingIdx >= 0) {
+        const prev = backupUsers[existingIdx];
+        record = {
+          ...prev,
+          google_uid: uid,
+          fullName: fullName || prev.fullName || prev.username,
+          email: email || prev.email || '',
+          phone: prev.phone || requestedPhone || '',
+          avatarUrl: avatarUrl || prev.avatarUrl || '',
+          org_code: prev.org_code || requestedOrgCode || '',
+        };
+        backupUsers[existingIdx] = record;
+      } else {
+        const derivedUsername = (email ? email.split('@')[0] : fullName || uid)
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]/g, '_')
+          .slice(0, 36);
+        record = {
+          id: uid,
+          google_uid: uid,
+          username: derivedUsername,
+          name: fullName,
+          fullName,
+          email,
+          phone: requestedPhone,
+          avatarUrl,
+          role: 'Community Member',
+          org_code: requestedOrgCode,
+          created_at: new Date().toISOString(),
+        };
+        backupUsers.push(record);
+      }
+      writePersistentJSON(USERS_BACKUP_FILE, backupUsers);
+
+      const token = signSessionToken({ userId: record.id, orgCode: record.org_code || '', role: record.role || 'Community Member' });
+      return res.json({
+        success: true,
+        token,
+        user: {
+          id: record.id,
+          username: record.username,
+          fullName: record.fullName,
+          email: record.email,
+          phone: record.phone || '',
+          avatarUrl: record.avatarUrl || '',
+          role: record.role || 'Community Member',
+          orgCode: record.org_code || '',
+        },
+      });
+    } catch (e: any) {
+      return res.status(500).json({ error: e?.message || "Google authentication failed" });
+    }
+  });
 
   // Super admin middleware (strictly signed HMAC token with superAdmin === true)
   const superAdminMiddleware = (req: any, res: any, next: any) => {

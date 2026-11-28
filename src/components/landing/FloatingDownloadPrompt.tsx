@@ -15,7 +15,6 @@ export const FloatingDownloadPrompt: React.FC<FloatingDownloadPromptProps> = ({ 
 
   const apkUrl = channels.stable.apkUrl;
   const stableTag = channels.stable.version;
-  const stableBuild = channels.stable.buildNumber ? `#${channels.stable.buildNumber}` : 'main';
 
   // Gently peek open once after 5.5s on landing visit, then periodically pulse the edge shield tab
   useEffect(() => {
@@ -75,10 +74,10 @@ export const FloatingDownloadPrompt: React.FC<FloatingDownloadPromptProps> = ({ 
                   </motion.div>
                   <div>
                     <div className="font-display text-sm font-extrabold text-slate-900 dark:text-white leading-tight">
-                      SafetyLink APK · v1 Stable
+                      SafetyLink APK
                     </div>
                     <div className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 font-bold">
-                      {stableTag} · Build {stableBuild} (main)
+                      {stableTag} · Android 8.0+
                     </div>
                   </div>
                 </div>
@@ -95,13 +94,13 @@ export const FloatingDownloadPrompt: React.FC<FloatingDownloadPromptProps> = ({ 
 
               <a
                 href={apkUrl}
-                download={`SafetyLink-v1-${stableTag}.apk`}
+                download={`SafetyLink-${stableTag}.apk`}
                 className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-md shadow-emerald-600/25 no-underline transition-all active:scale-[0.98]"
               >
                 <span className="flex items-center gap-2 min-w-0">
                   <Smartphone size={16} className="shrink-0" />
                   <span className="truncate text-xs font-extrabold leading-tight">
-                    Download Stable v1 ({stableTag})
+                    Download SafetyLink APK
                   </span>
                 </span>
                 <Download size={15} className="shrink-0" />
@@ -135,7 +134,7 @@ export const FloatingDownloadPrompt: React.FC<FloatingDownloadPromptProps> = ({ 
             exit={{ x: 60, opacity: 0 }}
             whileHover={{ x: -4 }}
             transition={{ type: 'spring', stiffness: 300, damping: 24 }}
-            aria-label={`Download SafetyLink Stable v1 APK ${stableTag}`}
+            aria-label={`Download SafetyLink APK ${stableTag}`}
             className={`pointer-events-auto flex items-center gap-2 pl-3 pr-3.5 py-2.5 rounded-l-2xl bg-white/95 dark:bg-[#0b1830]/95 backdrop-blur-xl border border-r-0 border-emerald-500/45 shadow-[0_12px_32px_rgba(2,6,23,0.28),0_0_20px_rgba(16,185,129,0.25)] text-slate-900 dark:text-white cursor-pointer group ${
               pulseAttention ? 'ring-2 ring-emerald-400/60' : ''
             }`}
@@ -149,7 +148,7 @@ export const FloatingDownloadPrompt: React.FC<FloatingDownloadPromptProps> = ({ 
               />
             </div>
             <div className="text-left hidden sm:block">
-              <div className="text-[11px] font-extrabold leading-none">APK v1 Stable</div>
+              <div className="text-[11px] font-extrabold leading-none">SafetyLink APK</div>
               <div className="text-[9px] font-mono text-emerald-700 dark:text-emerald-400 font-bold mt-0.5">{stableTag}</div>
             </div>
           </motion.button>

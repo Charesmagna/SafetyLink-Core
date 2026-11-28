@@ -1122,7 +1122,7 @@ const App: React.FC = () => {
           {!Capacitor.isNativePlatform() && (
             <a
               href={releaseChannels.stable.apkUrl}
-              download={`SafetyLink-v1-${releaseChannels.stable.version}.apk`}
+              download={`SafetyLink-${releaseChannels.stable.version}.apk`}
               target="_blank"
               rel="noopener noreferrer"
               className={`px-2 py-1.5 rounded-xl border text-[9px] font-mono font-bold uppercase tracking-wider transition-all flex items-center gap-1 shrink-0 ${
@@ -1130,10 +1130,10 @@ const App: React.FC = () => {
                   ? 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700'
                   : 'bg-emerald-950/50 hover:bg-emerald-900/60 border-emerald-500/30 text-emerald-400'
               }`}
-              title={`Download Official Stable v1 APK (${releaseChannels.stable.version}${releaseChannels.stable.buildNumber ? ` · Build #${releaseChannels.stable.buildNumber}` : ''}) — ${releaseChannels.parityNotice}`}
+              title={`Download SafetyLink APK (${releaseChannels.stable.version})`}
             >
               <span>⬇</span>
-              <span className="hidden sm:inline">APK v1 · {releaseChannels.stable.version}</span>
+              <span className="hidden sm:inline">SafetyLink APK · {releaseChannels.stable.version}</span>
             </a>
           )}
 

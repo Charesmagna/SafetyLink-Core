@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { Capacitor } from '@capacitor/core';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { signInWithEmailAndPassword, createUserWithEmailAndPassword, GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
+import { signInWithEmailAndPassword, createUserWithEmailAndPassword, GoogleAuthProvider, signInWithPopup, signInWithCredential, signOut } from 'firebase/auth';
 import { doc, setDoc, getDoc, updateDoc, deleteDoc, serverTimestamp, collection, onSnapshot, query, where } from 'firebase/firestore';
 import { Contact, PanicEvent, MeshNode, BleDevice, AuditLog, UserProfile, Organization, CustomTool, DispatchLogEntry, NotificationPanelLogEntry, DispatchSettings, PlatformIntegration, ClientDatabaseRecord, CameraDevice, CameraLocalCredentials, CameraEvidenceSnapshot, DisplaySettings, CommunitySafetyReport, DangerZone } from '../types';
 import { scanForNearbyDevices, stopScan, discoverAndBindTrigger, subscribeToKnownTrigger, disconnectDevice, DiscoveredDevice } from '../services/BleService';
@@ -661,6 +661,7 @@ async function fetchBackendApi(
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   const candidates = getBackendCandidates(customUrl);
   let lastError: unknown = null;
+  let lastServerFailure: { response: Response; baseUrl: string } | null = null;
 
   for (const base of candidates) {
     const url = `${base}${normalizedPath}`;
@@ -673,8 +674,9 @@ async function fetchBackendApi(
       });
       if (timeoutId) clearTimeout(timeoutId);
 
-      // On local static preview or edge miss (404/502/503 on relative origin), keep trying live workers
-      if ((response.status === 404 || response.status === 502 || response.status === 503) && base === '') {
+      // Fail over to next backend candidate on local 404 or transient upstream 502/503/504
+      if ((response.status === 404 && base === '') || response.status === 502 || response.status === 503 || response.status === 504) {
+        lastServerFailure = { response, baseUrl: base };
         continue;
       }
       return { response, baseUrl: base };
@@ -682,6 +684,7 @@ async function fetchBackendApi(
       lastError = err;
     }
   }
+  if (lastServerFailure) return lastServerFailure;
   throw lastError instanceof Error ? lastError : new Error('No connection to the SafetyLink server');
 }
 
@@ -1589,14 +1592,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          username: user.username,
-          fullName: user.fullName || user.username,
-          name: user.fullName || user.username,
-          phone: user.phone || '',
-          email: user.email || '',
-          password: user.password || 'demo123',
+          username: user.username.trim(),
+          fullName: (user.fullName || user.username).trim(),
+          name: (user.fullName || user.username).trim(),
+          phone: (user.phone || '').trim(),
+          email: (user.email || '').trim().toLowerCase(),
+          password: (user.password || '').trim(),
           role: user.role || 'Community Member',
-          org_code: user.orgCode || '',
+          org_code: (user.orgCode || '').trim().toUpperCase(),
           app_version: appVersion,
           device_model: deviceModel,
         })
@@ -1606,8 +1609,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         const data = await regRes.json();
         const createdUser: UserProfile = {
           id: data.user?.id || data.userId || `USR-${Date.now().toString().slice(-6)}`,
-          username: data.user?.username || user.username,
-          fullName: data.user?.fullName || user.fullName || user.username,
+          username: data.user?.username || user.username.trim(),
+          fullName: data.user?.fullName || user.fullName || user.username.trim(),
           phone: data.user?.phone || user.phone || '',
           whatsapp: user.whatsapp || '',
           email: data.user?.email || user.email || '',
@@ -1616,12 +1619,28 @@ export const useAppStore = create<AppState>((set, get) => ({
           avatarUrl: user.avatarUrl,
           createdAt: Date.now(),
           subscriptionStatus: 'active',
+          provisionalOffline: false,
           appVersion,
           deviceModel,
           pinCode: user.pinCode,
         } as any;
 
-        const updatedUsers = [...get().users.filter(u => u.username.toLowerCase() !== user.username.toLowerCase()), createdUser];
+        if (data.profileToken) {
+          try { localStorage.setItem('sl_profile_token', String(data.profileToken)); } catch {}
+        }
+
+        // Remove any stale provisional queue record for this username/email
+        const existingQueue = getStoredJSON<any[]>('sl_provisional_registrations', []);
+        const cleanedQueue = existingQueue.filter(
+          (p) =>
+            p.username?.toLowerCase() !== createdUser.username.toLowerCase() &&
+            (!createdUser.email || p.email?.toLowerCase() !== createdUser.email.toLowerCase())
+        );
+        if (cleanedQueue.length !== existingQueue.length) {
+          setStoredJSON('sl_provisional_registrations', cleanedQueue);
+        }
+
+        const updatedUsers = [...get().users.filter(u => u.username.toLowerCase() !== createdUser.username.toLowerCase()), createdUser];
         let nextRemembered = get().rememberedOrgs;
         if (createdUser.orgCode) {
           nextRemembered = rememberOrganizationRecord({ id: createdUser.orgCode, name: createdUser.orgCode });
@@ -1647,20 +1666,24 @@ export const useAppStore = create<AppState>((set, get) => ({
           setStoredJSON('sl_jwt_token', data.token);
           setStoredJSON('sl_current_user', createdUser);
           setStoredJSON('sl_demo_mode', false);
-          import('../services/ProfileSync').then(({ syncProfile }) => syncProfile()).catch(() => {});
+          import('../services/ProfileSync').then(({ syncProfile }) => syncProfile(true)).catch(() => {});
         }
         setStoredJSON('sl_users', updatedUsers);
         const realUsers = getStoredJSON<UserProfile[]>('sl_real_users', []);
-        setStoredJSON('sl_real_users', [...realUsers.filter(u => u.username.toLowerCase() !== user.username.toLowerCase()), createdUser]);
+        setStoredJSON('sl_real_users', [...realUsers.filter(u => u.username.toLowerCase() !== createdUser.username.toLowerCase()), createdUser]);
 
         get().addAuditLog('SECURITY', 'INFO', 'New User Registered (Live Backend)', `Username: ${createdUser.username}`);
         return { success: true };
       } else {
         const errBody = await regRes.json().catch(() => ({}));
-        if (regRes.status === 409 && errBody?.error) {
+        if (regRes.status === 409) {
           serverConflict = true;
-          return { success: false, error: errBody.error };
+          return { success: false, error: errBody?.error || 'Account already exists on server. Please sign in.' };
         }
+        if (regRes.status === 400 || regRes.status === 403) {
+          return { success: false, error: errBody?.error || `Registration rejected (${regRes.status}). Please verify your details.` };
+        }
+        console.warn('Backend /api/register returned server error, queueing provisional offline sync:', regRes.status, errBody);
       }
     } catch (netErr) {
       console.warn('Backend register call unreachable, queueing provisional offline registration:', netErr);
@@ -2053,13 +2076,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       return { success: true, role: 'USER' };
     }
 
-    // 3. Server-First /api/login endpoint (No local copy checked first when online!)
+    // 3. Server-First /api/login endpoint (sync any pending offline provisional account first so login succeeds immediately!)
     let networkReached = false;
     let backendErrorMsg = '';
-    const appVersion = localStorage.getItem('sl_active_version') || '1.1.1170';
+    const appVersion = localStorage.getItem('sl_active_version') || '1.1.1245';
     const deviceModel = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 60) : 'Android Device';
 
     try {
+      const pendingQueue = getStoredJSON<any[]>('sl_provisional_registrations', []);
+      if (pendingQueue.length > 0) {
+        const hasMatch = pendingQueue.some(
+          (item) =>
+            item?.username?.toLowerCase() === normUsername ||
+            (item?.email && item.email.toLowerCase() === normUsername)
+        );
+        if (hasMatch) {
+          await get().syncProvisionalAccounts().catch(() => 0);
+        }
+      }
+
       const effectiveUsername = rawUsername || rawOrgCode;
       const { response: loginRes } = await fetchBackendApi('/api/login', {
         method: 'POST',
@@ -2094,11 +2129,13 @@ export const useAppStore = create<AppState>((set, get) => ({
               fullName: data.user.fullName || data.user.name || effectiveUsername,
               phone: data.user.phone || '',
               email: data.user.email || '',
+              avatarUrl: data.user.avatarUrl || '',
               role: data.user.role || 'Community Member',
               orgCode: data.user.orgCode || data.user.org_code || rawOrgCode || '',
               createdAt: Date.now(),
               subscriptionStatus: 'trial',
               accountStatus: 'active',
+              provisionalOffline: false,
               appVersion,
               deviceModel,
             };
@@ -2123,7 +2160,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             setStoredJSON('sl_demo_mode', false);
             setStoredJSON('sl_jwt_token', data.token);
             get().addAuditLog('SECURITY', 'INFO', 'User Authenticated (Backend)', `User: ${userObj.username}`);
-            import('../services/ProfileSync').then(({ syncProfile }) => syncProfile()).catch(() => {});
+            import('../services/ProfileSync').then(({ syncProfile }) => syncProfile(true)).catch(() => {});
             setTimeout(() => get().syncProvisionalAccounts(), 500);
             return { success: true, role: 'USER' };
           }
@@ -2289,19 +2326,41 @@ export const useAppStore = create<AppState>((set, get) => ({
       provider.addScope('email');
       provider.setCustomParameters({ prompt: 'select_account' });
 
-      // Native Android: Google account picker from the phone (no popup, so it returns to the app).
-      // Browser: Firebase signInWithPopup flow.
-      let userCred: any;
-      let token = '';
+      // Native Android: try native Google picker first, then bridge into JS Firebase Auth;
+      // if native Google Sign-In fails (e.g., signing key SHA-1 change), automatically fall back to Chrome OAuth popup.
+      let userCred: any = null;
+      let firebaseIdToken = '';
       if (Capacitor.isNativePlatform()) {
-        const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
-        const nativeRes: any = await FirebaseAuthentication.signInWithGoogle({ skipNativeAuth: false });
-        userCred = { user: nativeRes?.user };
-        const idTokenRes = await FirebaseAuthentication.getIdToken().catch(() => ({ token: '' }));
-        token = idTokenRes?.token || nativeRes?.credential?.idToken || '';
+        try {
+          const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
+          const nativeRes: any = await FirebaseAuthentication.signInWithGoogle({ skipNativeAuth: false });
+          const nativeGoogleIdToken = nativeRes?.credential?.idToken || '';
+          const idTokenRes = await FirebaseAuthentication.getIdToken().catch(() => ({ token: '' }));
+          firebaseIdToken = idTokenRes?.token || '';
+
+          if (nativeGoogleIdToken) {
+            try {
+              const jsCred = await signInWithCredential(auth, GoogleAuthProvider.credential(nativeGoogleIdToken));
+              userCred = jsCred;
+              firebaseIdToken = await jsCred.user.getIdToken();
+            } catch {
+              userCred = { user: nativeRes?.user };
+            }
+          } else {
+            userCred = { user: nativeRes?.user };
+          }
+        } catch (nativeErr: any) {
+          const nativeMsg = String(nativeErr?.message || '').toLowerCase();
+          if (nativeMsg.includes('cancel') || nativeMsg.includes('dismissed')) {
+            return { success: false, error: 'Google sign-in was cancelled.' };
+          }
+          console.warn('[GoogleAuth] Native sign-in unavailable, falling back to OAuth popup:', nativeErr);
+          userCred = await signInWithPopup(auth, provider);
+          firebaseIdToken = typeof userCred.user?.getIdToken === 'function' ? await userCred.user.getIdToken() : '';
+        }
       } else {
         userCred = await signInWithPopup(auth, provider);
-        token = typeof userCred.user?.getIdToken === 'function' ? await userCred.user.getIdToken() : '';
+        firebaseIdToken = typeof userCred.user?.getIdToken === 'function' ? await userCred.user.getIdToken() : '';
       }
 
       const gUser = userCred?.user;
@@ -2310,7 +2369,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       const providerProfile = Array.isArray(gUser.providerData) && gUser.providerData.length > 0 ? gUser.providerData[0] : null;
-      const realEmail: string = (gUser.email || providerProfile?.email || '').trim();
+      const realEmail: string = (gUser.email || providerProfile?.email || '').trim().toLowerCase();
       const realDisplayName: string = (
         gUser.displayName ||
         providerProfile?.displayName ||
@@ -2335,7 +2394,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       // Also check if a local profile already exists for this uid or email to preserve phone/orgCode
       const localMatch = get().users.find(
-        u => u.id === gUser.uid || (realEmail && u.email?.toLowerCase() === realEmail.toLowerCase())
+        u => u.id === gUser.uid || (realEmail && u.email?.toLowerCase() === realEmail)
       );
 
       const cleanExistingName =
@@ -2343,7 +2402,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? existingDoc.fullName
           : '';
 
-      const userData: UserProfile = {
+      let userData: UserProfile = {
         ...(localMatch || {}),
         ...(existingDoc || {}),
         id: gUser.uid,
@@ -2362,7 +2421,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       // Persist clean public profile to Firestore without failing sign-in on strict rules
       try {
-        if (!existingDoc) {
+        if (!existingDoc && auth.currentUser?.uid === gUser.uid) {
           await setDoc(doc(db, 'users', gUser.uid), {
             uid: gUser.uid,
             username: userData.username.slice(0, 64),
@@ -2376,39 +2435,73 @@ export const useAppStore = create<AppState>((set, get) => ({
         console.warn('Firestore setDoc notice:', dbErr);
       }
 
-      // Sync Google user profile to backend
-      try {
-        await fetchBackendApi('/api/profile/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            id: userData.id,
-            username: userData.username,
-            name: userData.fullName,
-            email: userData.email,
-            phone: userData.phone,
-            role: userData.role,
-            orgCode: userData.orgCode,
-          })
-        }, get().customBackendUrl);
-      } catch (_) {}
+      // Exchange verified Firebase ID token with SafetyLink backend to sync user in platform DB & issue real session JWT
+      let sessionToken = firebaseIdToken || '';
+      const appVersion = localStorage.getItem('sl_active_version') || '1.1.1245';
+      const deviceModel = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 60) : 'Android Device';
+      if (firebaseIdToken) {
+        try {
+          const { response: authRes } = await fetchBackendApi('/api/auth/google', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              idToken: firebaseIdToken,
+              phone: userData.phone,
+              orgCode: userData.orgCode,
+              app_version: appVersion,
+              device_model: deviceModel,
+            }),
+          }, get().customBackendUrl);
+          if (authRes.ok) {
+            const authData = await authRes.json().catch(() => ({} as any));
+            if (authData?.token) sessionToken = authData.token;
+            if (authData?.profileToken) {
+              try { localStorage.setItem('sl_profile_token', String(authData.profileToken)); } catch {}
+            }
+            if (authData?.user) {
+              userData = {
+                ...userData,
+                id: authData.user.id || userData.id,
+                username: authData.user.username || userData.username,
+                fullName: authData.user.fullName || userData.fullName,
+                email: authData.user.email || userData.email,
+                phone: authData.user.phone || userData.phone,
+                avatarUrl: authData.user.avatarUrl || userData.avatarUrl,
+                role: (authData.user.role || userData.role) as any,
+                orgCode: authData.user.orgCode || authData.user.org_code || userData.orgCode,
+              };
+            }
+          }
+        } catch (syncErr) {
+          console.warn('Google backend sync notice:', syncErr);
+        }
+      }
 
       const nextUsers = [
         ...get().users.filter(u => u.id !== userData.id && (!userData.email || u.email?.toLowerCase() !== userData.email.toLowerCase())),
         userData,
       ];
+      const realUsers = getStoredJSON<UserProfile[]>('sl_real_users', []);
+      const nextRealUsers = [
+        ...realUsers.filter(u => u.id !== userData.id && (!userData.email || u.email?.toLowerCase() !== userData.email.toLowerCase())),
+        userData,
+      ];
 
       set({
         currentUser: userData,
-        token: token || 'google-firebase-session',
+        token: sessionToken || 'google-firebase-session',
         superAdminActive: false,
-        currentOrg: userData.orgCode ? { id: userData.orgCode } as any : null,
+        demoMode: false,
+        currentOrg: userData.orgCode ? { id: userData.orgCode, name: userData.orgCode } as any : null,
         users: nextUsers,
       });
-      setStoredJSON('sl_jwt_token', token || 'google-firebase-session');
+      setStoredJSON('sl_jwt_token', sessionToken || 'google-firebase-session');
       setStoredJSON('sl_current_user', userData);
       setStoredJSON('sl_super_admin', false);
+      setStoredJSON('sl_demo_mode', false);
       setStoredJSON('sl_users', nextUsers);
+      setStoredJSON('sl_real_users', nextRealUsers);
+      import('../services/ProfileSync').then(({ syncProfile }) => syncProfile(true)).catch(() => {});
       get().addAuditLog('SECURITY', 'INFO', 'User Authenticated via Google', `User: ${userData.fullName} (${userData.email})`);
       get().addToast(`Signed in as ${userData.fullName}`, 'success');
 
@@ -2423,9 +2516,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         return { success: false, error: 'Browser blocked the Google Sign-In popup. Allow popups for this site and try again.' };
       }
       if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
         return {
           success: false,
-          error: `Domain "${typeof window !== 'undefined' ? window.location.hostname : ''}" is not authorized in Firebase Auth → Authorized Domains. Add it in Firebase Console or open SafetyLink at safetylink.online.`,
+          error: host === 'www.safetylink.online'
+            ? 'Please open https://safetylink.online (without "www") to sign in with Google.'
+            : `Domain "${host}" is not authorized in Firebase Auth → Authorized Domains. Open SafetyLink at https://safetylink.online.`,
         };
       }
       if (msg.includes('missing initial state') || msg.includes('sessionStorage') || msg.includes('cross-origin')) {
@@ -2639,6 +2735,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   logout: () => {
+    void get().syncProvisionalAccounts().catch(() => {});
+    signOut(auth).catch(() => {});
+    if (Capacitor.isNativePlatform()) {
+      import('@capacitor-firebase/authentication')
+        .then(({ FirebaseAuthentication }) => FirebaseAuthentication.signOut())
+        .catch(() => {});
+    }
     set({ currentUser: null, currentOrg: null, superAdminActive: false, token: null, localAdminToken: null });
     setStoredJSON('sl_current_user', null);
     setStoredJSON('sl_current_org', null);

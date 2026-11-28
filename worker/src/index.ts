@@ -502,7 +502,7 @@ const dl = (key: string, file: string, fallbackKey?: string) => async (c: any) =
   return new Response(obj.body, { headers: { 'Content-Type': 'application/vnd.android.package-archive', 'Content-Disposition': `attachment; filename="${file}"`, 'Content-Length': String(obj.size), 'Cache-Control': 'no-cache' } });
 };
 app.get('/download/beta/safetylink.apk', dl('safetylink-beta-latest.apk', 'SafetyLink-Beta.apk', 'safetylink-latest.apk'));
-app.get('/download/v1/safetylink.apk', dl('safetylink-latest.apk', 'SafetyLink-v1.apk', 'safetylink-v1-latest.apk'));
+app.get('/download/v1/safetylink.apk', dl('safetylink-latest.apk', 'SafetyLink.apk', 'safetylink-v1-latest.apk'));
 
 app.get('/download/safetylink.apk', async (c) => {
   const obj: any = (await (c.env as any).RELEASES?.get('safetylink-latest.apk')) || (await (c.env as any).RELEASES?.get('safetylink-v1-latest.apk'));
@@ -510,7 +510,7 @@ app.get('/download/safetylink.apk', async (c) => {
   return new Response(obj.body, {
     headers: {
       'Content-Type': 'application/vnd.android.package-archive',
-      'Content-Disposition': 'attachment; filename="SafetyLink-v1.apk"',
+      'Content-Disposition': 'attachment; filename="SafetyLink.apk"',
       'Content-Length': String(obj.size),
       'Cache-Control': 'no-cache',
     },
@@ -545,12 +545,12 @@ app.get('/api/app/latest', async (c) => {
   const latestBeta = Array.isArray(betaList) && betaList.length > 0 ? betaList[0] : latest;
   return c.json({
     version: latest?.version || '1.1',
-    channel: 'v1-stable',
-    apkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/v1/safetylink.apk',
+    channel: 'official',
+    apkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk',
     downloadUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk',
     betaApkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/beta/safetylink.apk',
     betaVersion: latestBeta?.version || latest?.version || '1.1',
-    notes: 'SafetyLink Version 1 — Official Stable Release (All promoted features included)',
+    notes: 'SafetyLink Official Release',
     date: latest?.date || new Date().toISOString()
   });
 });
@@ -1024,14 +1024,178 @@ app.get('/api/init-db', async (c) => {
   for (const stmt of initStatements.split(';')) {
     if (stmt.trim()) await c.env.DB!.prepare(stmt).run();
   }
+  await c.env.DB!.prepare('ALTER TABLE users ADD COLUMN full_name TEXT').run().catch(() => {});
+  await c.env.DB!.prepare('ALTER TABLE users ADD COLUMN phone TEXT').run().catch(() => {});
   await c.env.DB!.prepare('ALTER TABLE users ADD COLUMN password_hash TEXT').run().catch(() => {});
   await c.env.DB!.prepare("ALTER TABLE users ADD COLUMN status TEXT DEFAULT 'active'").run().catch(() => {});
   await c.env.DB!.prepare('ALTER TABLE users ADD COLUMN app_version TEXT').run().catch(() => {});
   await c.env.DB!.prepare('ALTER TABLE users ADD COLUMN device_model TEXT').run().catch(() => {});
   await c.env.DB!.prepare('ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 1').run().catch(() => {});
+  await c.env.DB!.prepare('ALTER TABLE users ADD COLUMN google_uid TEXT').run().catch(() => {});
+  await c.env.DB!.prepare('ALTER TABLE users ADD COLUMN avatar_url TEXT').run().catch(() => {});
 
   return c.json({ ok: true });
 });
+
+let authSchemaEnsured = false;
+async function ensureAuthSchema(db: D1Database): Promise<void> {
+  if (authSchemaEnsured) return;
+  try {
+    await db.prepare(`CREATE TABLE IF NOT EXISTS organisations (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      contact_name TEXT,
+      contact_email TEXT UNIQUE,
+      password_hash TEXT,
+      created_at INTEGER NOT NULL
+    )`).run().catch(() => {});
+    await db.prepare(`CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      org_id TEXT,
+      username TEXT UNIQUE,
+      full_name TEXT,
+      email TEXT,
+      phone TEXT,
+      role TEXT DEFAULT 'Community Member',
+      password_hash TEXT,
+      status TEXT DEFAULT 'active',
+      app_version TEXT,
+      device_model TEXT,
+      token_version INTEGER DEFAULT 1,
+      google_uid TEXT,
+      avatar_url TEXT,
+      last_seen INTEGER,
+      lat REAL,
+      lng REAL,
+      sos_active INTEGER DEFAULT 0,
+      created_at INTEGER
+    )`).run().catch(() => {});
+    await db.prepare(`CREATE TABLE IF NOT EXISTS org_join_requests (
+      id TEXT PRIMARY KEY,
+      org_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      username TEXT,
+      full_name TEXT,
+      phone TEXT,
+      email TEXT,
+      requested_role TEXT DEFAULT 'Community Member',
+      status TEXT DEFAULT 'PENDING',
+      created_at INTEGER NOT NULL
+    )`).run().catch(() => {});
+    await db.prepare(`CREATE TABLE IF NOT EXISTS incidents (
+      id TEXT PRIMARY KEY,
+      org_id TEXT,
+      user_id TEXT,
+      type TEXT DEFAULT 'PANIC',
+      lat REAL,
+      lng REAL,
+      resolved INTEGER DEFAULT 0,
+      created_at INTEGER
+    )`).run().catch(() => {});
+
+    // Idempotently add any columns missing on older D1 tables (e.g. phone, full_name, status, token_version)
+    const alterCols = [
+      'ALTER TABLE users ADD COLUMN full_name TEXT',
+      'ALTER TABLE users ADD COLUMN phone TEXT',
+      'ALTER TABLE users ADD COLUMN password_hash TEXT',
+      "ALTER TABLE users ADD COLUMN status TEXT DEFAULT 'active'",
+      'ALTER TABLE users ADD COLUMN app_version TEXT',
+      'ALTER TABLE users ADD COLUMN device_model TEXT',
+      'ALTER TABLE users ADD COLUMN token_version INTEGER DEFAULT 1',
+      'ALTER TABLE users ADD COLUMN google_uid TEXT',
+      'ALTER TABLE users ADD COLUMN avatar_url TEXT',
+    ];
+    for (const sql of alterCols) {
+      await db.prepare(sql).run().catch(() => {});
+    }
+    authSchemaEnsured = true;
+  } catch {
+    // Allow next request to retry schema init if D1 was transiently unavailable
+  }
+}
+
+const FIREBASE_PROJECT_ID = 'safetylink-99e56';
+const FIREBASE_JWKS_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+let cachedFirebaseJwks: { keys: any[]; expiresAt: number } | null = null;
+
+function b64UrlToUint8Array(input: string): Uint8Array {
+  const pad = input.length % 4 === 0 ? '' : '='.repeat(4 - (input.length % 4));
+  const b64 = input.replace(/-/g, '+').replace(/_/g, '/') + pad;
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+async function getFirebaseJwks(): Promise<any[]> {
+  if (cachedFirebaseJwks && cachedFirebaseJwks.expiresAt > Date.now()) {
+    return cachedFirebaseJwks.keys;
+  }
+  const res = await fetch(FIREBASE_JWKS_URL);
+  if (!res.ok) throw new Error(`Unable to fetch Firebase signing keys (${res.status})`);
+  const data: any = await res.json();
+  const keys = Array.isArray(data?.keys) ? data.keys : [];
+  cachedFirebaseJwks = { keys, expiresAt: Date.now() + 60 * 60 * 1000 };
+  return keys;
+}
+
+async function verifyFirebaseGoogleIdToken(idToken: string): Promise<{
+  uid: string;
+  email: string;
+  name: string;
+  picture: string;
+  emailVerified: boolean;
+} | null> {
+  try {
+    const parts = String(idToken || '').trim().split('.');
+    if (parts.length !== 3) return null;
+    const [headerB64, payloadB64, sigB64] = parts;
+    const header = JSON.parse(new TextDecoder().decode(b64UrlToUint8Array(headerB64)));
+    const payload = JSON.parse(new TextDecoder().decode(b64UrlToUint8Array(payloadB64)));
+
+    if (header?.alg !== 'RS256' || !header?.kid) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (payload?.aud !== FIREBASE_PROJECT_ID) return null;
+    if (payload?.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) return null;
+    if (typeof payload?.sub !== 'string' || !payload.sub.trim()) return null;
+    if (typeof payload?.exp !== 'number' || payload.exp <= nowSec) return null;
+    if (typeof payload?.iat !== 'number' || payload.iat > nowSec + 300) return null;
+
+    let keys = await getFirebaseJwks();
+    let jwk = keys.find((k: any) => k.kid === header.kid);
+    if (!jwk) {
+      cachedFirebaseJwks = null;
+      keys = await getFirebaseJwks();
+      jwk = keys.find((k: any) => k.kid === header.kid);
+    }
+    if (!jwk) return null;
+
+    const cryptoKey = await crypto.subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    const verified = await crypto.subtle.verify(
+      'RSASSA-PKCS1-v1_5',
+      cryptoKey,
+      b64UrlToUint8Array(sigB64),
+      new TextEncoder().encode(`${headerB64}.${payloadB64}`)
+    );
+    if (!verified) return null;
+
+    return {
+      uid: String(payload.sub).trim(),
+      email: String(payload.email || '').trim().toLowerCase(),
+      name: String(payload.name || '').trim(),
+      picture: String(payload.picture || '').trim(),
+      emailVerified: Boolean(payload.email_verified),
+    };
+  } catch {
+    return null;
+  }
+}
 
 // ── AUTH ──────────────────────────────────────────────────────────────────────
 const ORG_STOP_WORDS = new Set([
@@ -1072,13 +1236,15 @@ function generateCryptoOrgSuffix(length = 5): string {
 }
 
 const handleRegisterOrg = async (c: any) => {
+  await ensureAuthSchema(c.env.DB!);
   const body: any = await c.req.json();
-  const email = body.email || body.contactEmail || body.contact_email;
-  const password = body.password || body.admin_password;
-  const orgName = body.orgName || body.org_name || body.name;
-  const contactName = body.contactName || body.contact_name || orgName || 'Admin';
+  const email = String(body.email || body.contactEmail || body.contact_email || '').trim().toLowerCase();
+  const password = String(body.password || body.admin_password || '').trim();
+  const orgName = String(body.orgName || body.org_name || body.name || '').trim();
+  const contactName = String(body.contactName || body.contact_name || orgName || 'Admin').trim();
 
   if (!email || !password || !orgName || !contactName) return c.json({ error: 'All fields required' }, 400);
+  if (password.length < 4) return c.json({ error: 'Password must be at least 4 characters' }, 400);
   const abbrev = buildOrgAbbrev(orgName);
 
   // If the client previewed a valid non-predictable SL-<ABBREV>-<RAND5> code, honour it if unused;
@@ -1108,13 +1274,13 @@ const handleRegisterOrg = async (c: any) => {
   try {
     await c.env.DB!.prepare(
       'INSERT INTO organisations (id, name, contact_name, contact_email, password_hash, created_at) VALUES (?,?,?,?,?,?)'
-    ).bind(orgId, orgName, contactName, email.toLowerCase(), hash, now).run();
+    ).bind(orgId, orgName, contactName, email, hash, now).run();
 
     // 14-day trial. The server records it; the admin decides later whether an expired trial is blocked.
     const trialEndsAt = new Date(now + 14 * 24 * 60 * 60 * 1000).toISOString();
     await c.env.DB?.prepare('CREATE TABLE IF NOT EXISTS org_trials (org_id TEXT PRIMARY KEY, trial_ends_at TEXT NOT NULL)').run().catch(() => {});
     await c.env.DB?.prepare('INSERT OR REPLACE INTO org_trials (org_id, trial_ends_at) VALUES (?, ?)').bind(orgId, trialEndsAt).run().catch(() => {});
-    const token = await makeToken(c.env, { orgId, email: email.toLowerCase() });
+    const token = await makeToken(c.env, { orgId, email });
     return c.json({
       success: true,
       token,
@@ -1122,14 +1288,14 @@ const handleRegisterOrg = async (c: any) => {
       org_code: orgId,
       orgName,
       name: orgName,
-      email: email.toLowerCase(),
+      email,
       trialEndsAt,
       organization: {
         id: orgId,
         name: orgName,
         org_code: orgId,
         contactName,
-        contactEmail: email.toLowerCase(),
+        contactEmail: email,
         approved: true,
         subscriptionStatus: 'trial',
         createdAt: now,
@@ -1145,37 +1311,61 @@ app.post('/api/auth/register-org', handleRegisterOrg);
 app.post('/api/register-org', handleRegisterOrg);
 
 app.on('POST', ['/api/auth/register-user', '/api/register'], async (c) => {
+  await ensureAuthSchema(c.env.DB!);
   const body: any = await c.req.json();
-  const username = body.username;
-  const password = body.password;
-  const email = body.email;
-  const phone = body.phone;
-  const orgCode = body.orgCode || body.org_code;
-  const role = body.role || 'Community Member';
-  const appVersion = body.appVersion || body.app_version || '1.1.1170';
-  const deviceModel = body.deviceModel || body.device_model || '';
+  const username = String(body.username || '').trim();
+  const password = String(body.password || '').trim();
+  const fullName = String(body.fullName || body.name || username).trim();
+  const email = String(body.email || '').trim().toLowerCase();
+  const phone = String(body.phone || '').trim();
+  const orgCode = String(body.orgCode || body.org_code || '').trim().toUpperCase();
+  const role = String(body.role || 'Community Member').trim() || 'Community Member';
+  const appVersion = String(body.appVersion || body.app_version || '1.1.1245').trim();
+  const deviceModel = String(body.deviceModel || body.device_model || '').trim().slice(0, 120);
+
   if (!username || !password) return c.json({ error: 'Username and password required' }, 400);
+  if (password.length < 4) return c.json({ error: 'Password must be at least 4 characters' }, 400);
+
+  // Case-insensitive duplicate check before insert
+  const existing = await c.env.DB!.prepare(
+    'SELECT id, username, email FROM users WHERE LOWER(username) = LOWER(?) OR (? != "" AND LOWER(email) = LOWER(?)) LIMIT 1'
+  ).bind(username, email, email).first().catch(() => null) as any;
+  if (existing) {
+    const conflictField = email && String(existing.email || '').toLowerCase() === email ? 'Email' : 'Username';
+    return c.json({ error: `${conflictField} is already registered. Please sign in instead.` }, 409);
+  }
+
   const hash = await hashPassword(password, c.env.JWT_SECRET || 'sl-salt');
   const id = crypto.randomUUID();
   const now = Date.now();
   try {
     await c.env.DB!.prepare(
-      "INSERT INTO users (id, org_id, username, email, phone, role, password_hash, status, app_version, device_model, token_version, last_seen, created_at) VALUES (?,?,?,?,?,?,?,'active',?,?,1,?,?)"
-    ).bind(id, orgCode || null, username, email || null, phone || null, role, hash, appVersion, deviceModel, now, now).run().catch(async () => {
-      await c.env.DB!.prepare(
-        'INSERT INTO users (id, org_id, username, email, phone, role, password_hash, created_at) VALUES (?,?,?,?,?,?,?,?)'
-      ).bind(id, orgCode || null, username, email || null, phone || null, role, hash, now).run();
-    });
+      "INSERT INTO users (id, org_id, username, full_name, email, phone, role, password_hash, status, app_version, device_model, token_version, last_seen, created_at) VALUES (?,?,?,?,?,?,?,?,'active',?,?,1,?,?)"
+    ).bind(id, orgCode || null, username, fullName, email || null, phone || null, role, hash, appVersion, deviceModel, now, now).run();
 
     if (orgCode) {
       await c.env.DB!.prepare(
         `INSERT OR IGNORE INTO org_join_requests (id, org_id, user_id, username, full_name, phone, email, requested_role, status, created_at) VALUES (?,?,?,?,?,?,?,?,'PENDING',?)`
-      ).bind(crypto.randomUUID(), orgCode.toUpperCase(), id, username, body.fullName || username, phone || '', email || '', role, now).run().catch(() => {});
+      ).bind(crypto.randomUUID(), orgCode, id, username, fullName, phone || '', email || '', role, now).run().catch(() => {});
+    }
+
+    // Immediately register zero-airtime / platform profile record when phone is provided
+    let profileToken = '';
+    if (phone && phone.replace(/[^0-9]/g, '').length >= 7) {
+      const synced = await syncProfile(c.env.DB!, {
+        phone,
+        name: fullName,
+        orgCode: orgCode || 'INDIVIDUAL',
+        contacts: [],
+      }, '').catch(() => null);
+      if (synced?.ok && synced.token) profileToken = synced.token;
     }
 
     const token = await makeToken(c.env, { userId: id, orgId: orgCode || null, username, role, tokenVersion: 1 });
     return c.json({
+      success: true,
       token,
+      profileToken: profileToken || undefined,
       userId: id,
       orgId: orgCode || null,
       org_code: orgCode || null,
@@ -1184,27 +1374,29 @@ app.on('POST', ['/api/auth/register-user', '/api/register'], async (c) => {
       user: {
         id,
         username,
-        fullName: body.fullName || username,
-        email: email || '',
-        phone: phone || '',
+        fullName,
+        email,
+        phone,
         role,
-        orgId: orgCode || '',
-        org_code: orgCode || '',
-        orgCode: orgCode || '',
+        orgId: orgCode,
+        org_code: orgCode,
+        orgCode,
         accountStatus: 'active',
       }
     });
   } catch (e: any) {
-    if (e.message?.includes('UNIQUE')) return c.json({ error: 'Username taken' }, 409);
-    return c.json({ error: 'Registration failed' }, 500);
+    if (e.message?.includes('UNIQUE')) return c.json({ error: 'Username or email is already registered. Please sign in.' }, 409);
+    console.error('[Worker /api/register] insert failed:', e?.message || e);
+    return c.json({ error: 'Registration failed on server. Please try again.' }, 500);
   }
 });
 
 const handleLogin = async (c: any) => {
+  await ensureAuthSchema(c.env.DB!);
   const body: any = await c.req.json();
   const username = String(body.username || '').trim();
-  const password = body.password || body.admin_password || '';
-  const orgCode = String(body.orgCode || body.org_code || '').trim();
+  const password = String(body.password || body.admin_password || '').trim();
+  const orgCode = String(body.orgCode || body.org_code || '').trim().toUpperCase();
   const appVersion = String(body.appVersion || body.app_version || '');
   const deviceModel = String(body.deviceModel || body.device_model || '');
   const ip = c.req.header('CF-Connecting-IP') || 'unknown';
@@ -1216,13 +1408,13 @@ const handleLogin = async (c: any) => {
   if (username) {
     if (orgCode) {
       user = await c.env.DB!.prepare(
-        'SELECT id, username, org_id, role, email, phone, status, token_version FROM users WHERE (LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)) AND UPPER(COALESCE(org_id, "")) = UPPER(?) AND password_hash = ?'
-      ).bind(username, username, orgCode, hash).first().catch(() => null);
+        'SELECT id, username, full_name, org_id, role, email, phone, avatar_url, status, token_version FROM users WHERE (LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) OR (phone IS NOT NULL AND phone != "" AND phone = ?)) AND UPPER(COALESCE(org_id, "")) = UPPER(?) AND password_hash = ?'
+      ).bind(username, username, username, orgCode, hash).first().catch(() => null);
     }
     if (!user) {
       user = await c.env.DB!.prepare(
-        'SELECT id, username, org_id, role, email, phone, status, token_version FROM users WHERE (LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)) AND password_hash = ?'
-      ).bind(username, username, hash).first().catch(() => null);
+        'SELECT id, username, full_name, org_id, role, email, phone, avatar_url, status, token_version FROM users WHERE (LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?) OR (phone IS NOT NULL AND phone != "" AND phone = ?)) AND password_hash = ?'
+      ).bind(username, username, username, hash).first().catch(() => null);
     }
   }
   if (!user) {
@@ -1269,19 +1461,20 @@ const handleLogin = async (c: any) => {
     orgId: user.org_id,
     org_code: user.org_id,
     username: user.username,
-    role: user.role || 'User',
-    email: user.email,
-    phone: user.phone,
+    role: user.role || 'Community Member',
+    email: user.email || '',
+    phone: user.phone || '',
     user: {
       id: user.id,
       username: user.username,
-      fullName: user.username,
+      fullName: user.full_name || user.username,
       orgId: user.org_id || '',
       org_code: user.org_id || '',
       orgCode: user.org_id || '',
-      role: user.role || 'User',
+      role: user.role || 'Community Member',
       email: user.email || '',
       phone: user.phone || '',
+      avatarUrl: user.avatar_url || '',
       accountStatus: user.status || 'active',
     }
   });
@@ -1290,8 +1483,114 @@ const handleLogin = async (c: any) => {
 app.post('/api/auth/login', handleLogin);
 app.post('/api/login', handleLogin);
 
+// Verified Firebase Google Sign-In -> Syncs Google user into D1 users table and returns a real SafetyLink session token
+app.post('/api/auth/google', async (c) => {
+  await ensureAuthSchema(c.env.DB!);
+  const body: any = await c.req.json().catch(() => ({}));
+  const idToken = String(body.idToken || '').trim();
+  if (!idToken) return c.json({ error: 'Firebase ID token is required' }, 400);
+
+  const verified = await verifyFirebaseGoogleIdToken(idToken);
+  if (!verified || !verified.uid) {
+    return c.json({ error: 'Invalid or expired Google authentication token. Please sign in again.' }, 401);
+  }
+
+  const now = Date.now();
+  const appVersion = String(body.appVersion || body.app_version || '1.1.1245').trim();
+  const deviceModel = String(body.deviceModel || body.device_model || '').trim().slice(0, 120);
+  const requestedPhone = String(body.phone || '').trim();
+  const requestedOrgCode = String(body.orgCode || body.org_code || '').trim().toUpperCase();
+
+  let user: any = await c.env.DB!.prepare(
+    'SELECT id, username, full_name, org_id, role, email, phone, avatar_url, status, token_version, google_uid FROM users WHERE google_uid = ? OR id = ? OR (? != "" AND LOWER(email) = LOWER(?)) LIMIT 1'
+  ).bind(verified.uid, verified.uid, verified.email, verified.email).first().catch(() => null);
+
+  if (user) {
+    if (user.status === 'suspended' || user.status === 'deactivated') {
+      return c.json({ error: `Account is ${user.status}. Please contact support.` }, 403);
+    }
+    const nextName = verified.name || user.full_name || user.username;
+    const nextAvatar = verified.picture || user.avatar_url || '';
+    const nextPhone = user.phone || requestedPhone || '';
+    const nextOrg = user.org_id || requestedOrgCode || null;
+    await c.env.DB!.prepare(
+      'UPDATE users SET google_uid = ?, full_name = ?, avatar_url = ?, phone = COALESCE(NULLIF(?, ""), phone), last_seen = ?, app_version = COALESCE(NULLIF(?, ""), app_version), device_model = COALESCE(NULLIF(?, ""), device_model) WHERE id = ?'
+    ).bind(verified.uid, nextName, nextAvatar, nextPhone, now, appVersion, deviceModel, user.id).run().catch(() => {});
+    user = { ...user, full_name: nextName, avatar_url: nextAvatar, phone: nextPhone, org_id: nextOrg };
+  } else {
+    const baseUsername = (verified.email ? verified.email.split('@')[0] : verified.name || verified.uid)
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]/g, '_')
+      .slice(0, 36) || `user_${verified.uid.slice(0, 8)}`;
+    let finalUsername = baseUsername;
+    const taken = await c.env.DB!.prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?) LIMIT 1').bind(finalUsername).first().catch(() => null);
+    if (taken) {
+      finalUsername = `${baseUsername.slice(0, 28)}_${verified.uid.slice(0, 6).toLowerCase()}`;
+    }
+    const id = verified.uid;
+    const fullName = verified.name || finalUsername;
+    const role = 'Community Member';
+    await c.env.DB!.prepare(
+      "INSERT INTO users (id, org_id, username, full_name, email, phone, role, password_hash, status, app_version, device_model, token_version, google_uid, avatar_url, last_seen, created_at) VALUES (?,?,?,?,?,?,?,'GOOGLE_OAUTH','active',?,?,1,?,?,?,?)"
+    ).bind(id, requestedOrgCode || null, finalUsername, fullName, verified.email || null, requestedPhone || null, role, appVersion, deviceModel, verified.uid, verified.picture || null, now, now).run();
+    user = {
+      id,
+      username: finalUsername,
+      full_name: fullName,
+      org_id: requestedOrgCode || '',
+      role,
+      email: verified.email,
+      phone: requestedPhone,
+      avatar_url: verified.picture,
+      status: 'active',
+      token_version: 1,
+    };
+  }
+
+  let profileToken = '';
+  if (user.phone && String(user.phone).replace(/[^0-9]/g, '').length >= 7) {
+    const synced = await syncProfile(c.env.DB!, {
+      phone: user.phone,
+      name: user.full_name || user.username,
+      orgCode: user.org_id || 'INDIVIDUAL',
+      contacts: [],
+    }, '').catch(() => null);
+    if (synced?.ok && synced.token) profileToken = synced.token;
+  }
+
+  const token = await makeToken(c.env, {
+    userId: user.id,
+    orgId: user.org_id || null,
+    username: user.username,
+    role: user.role || 'Community Member',
+    tokenVersion: user.token_version || 1,
+  });
+
+  return c.json({
+    success: true,
+    token,
+    profileToken: profileToken || undefined,
+    userId: user.id,
+    username: user.username,
+    role: user.role || 'Community Member',
+    user: {
+      id: user.id,
+      username: user.username,
+      fullName: user.full_name || user.username,
+      email: user.email || verified.email || '',
+      phone: user.phone || '',
+      avatarUrl: user.avatar_url || verified.picture || '',
+      role: user.role || 'Community Member',
+      orgCode: user.org_id || '',
+      org_code: user.org_id || '',
+      accountStatus: user.status || 'active',
+    },
+  });
+});
+
 // ── PANIC / SOS ───────────────────────────────────────────────────────────────
 app.post('/api/panic', async (c) => {
+  if (c.env.DB) await ensureAuthSchema(c.env.DB);
   const body = (await c.req.json()) as any;
   const { userId, orgId, callerName, callerNumber } = body;
   const lat = body.lat ?? body.latitude;
@@ -1895,16 +2194,18 @@ app.get('/api/org/:orgId/members', authMiddleware, async (c) => {
   const orgId = c.req.param('orgId');
   if (!isOrgAuthorized(c, orgId)) return c.json({ error: 'Forbidden' }, 403);
   if (!c.env.DB) return c.json([]);
+  await ensureAuthSchema(c.env.DB);
   const { results } = await c.env.DB.prepare(
-    'SELECT id, username, email, phone, role, status, app_version, device_model, last_seen, lat, lng, sos_active FROM users WHERE UPPER(org_id)=UPPER(?) ORDER BY last_seen DESC LIMIT 200'
-  ).bind(orgId).all();
-  return c.json(results);
+    'SELECT id, username, full_name, email, phone, role, status, app_version, device_model, last_seen, lat, lng, sos_active FROM users WHERE UPPER(org_id)=UPPER(?) ORDER BY last_seen DESC LIMIT 200'
+  ).bind(orgId).all().catch(() => ({ results: [] }));
+  return c.json(results || []);
 });
 
 app.get('/api/org/:orgId/join-requests', authMiddleware, async (c) => {
   const orgId = c.req.param('orgId');
   if (!isOrgAuthorized(c, orgId)) return c.json({ error: 'Forbidden' }, 403);
   if (!c.env.DB) return c.json({ requests: [] });
+  await ensureAuthSchema(c.env.DB);
   const { results } = await c.env.DB.prepare(
     "SELECT * FROM org_join_requests WHERE UPPER(org_id)=UPPER(?) AND status='PENDING' ORDER BY created_at DESC LIMIT 100"
   ).bind(orgId).all().catch(() => ({ results: [] }));
@@ -1912,6 +2213,7 @@ app.get('/api/org/:orgId/join-requests', authMiddleware, async (c) => {
 });
 
 app.post('/api/org/:orgId/join-requests', authMiddleware, async (c) => {
+  if (c.env.DB) await ensureAuthSchema(c.env.DB);
   const orgId = c.req.param('orgId').toUpperCase();
   const body: any = await c.req.json().catch(() => ({}));
   const reqId = crypto.randomUUID();
@@ -1927,6 +2229,7 @@ app.post('/api/org/:orgId/join-requests', authMiddleware, async (c) => {
 app.post('/api/org/:orgId/join-requests/:requestId/approve', authMiddleware, async (c) => {
   const { orgId, requestId } = c.req.param();
   if (!isOrgAuthorized(c, orgId)) return c.json({ error: 'Forbidden' }, 403);
+  if (c.env.DB) await ensureAuthSchema(c.env.DB);
   const reqRow: any = await c.env.DB?.prepare('SELECT * FROM org_join_requests WHERE id=? AND UPPER(org_id)=UPPER(?)').bind(requestId, orgId).first().catch(() => null);
   if (!reqRow) return c.json({ error: 'Join request not found' }, 404);
   await c.env.DB?.prepare("UPDATE org_join_requests SET status='APPROVED' WHERE id=?").bind(requestId).run();
@@ -1937,6 +2240,7 @@ app.post('/api/org/:orgId/join-requests/:requestId/approve', authMiddleware, asy
 app.post('/api/org/:orgId/join-requests/:requestId/reject', authMiddleware, async (c) => {
   const { orgId, requestId } = c.req.param();
   if (!isOrgAuthorized(c, orgId)) return c.json({ error: 'Forbidden' }, 403);
+  if (c.env.DB) await ensureAuthSchema(c.env.DB);
   await c.env.DB?.prepare("UPDATE org_join_requests SET status='REJECTED' WHERE id=? AND UPPER(org_id)=UPPER(?)").bind(requestId, orgId).run();
   return c.json({ ok: true, status: 'REJECTED' });
 });
@@ -1944,6 +2248,7 @@ app.post('/api/org/:orgId/join-requests/:requestId/reject', authMiddleware, asyn
 app.post('/api/org/:orgId/members/:userId/status', authMiddleware, async (c) => {
   const { orgId, userId } = c.req.param();
   if (!isOrgAuthorized(c, orgId)) return c.json({ error: 'Forbidden' }, 403);
+  if (c.env.DB) await ensureAuthSchema(c.env.DB);
   const body: any = await c.req.json().catch(() => ({}));
   const action = String(body.action || 'ACTIVATE').toUpperCase();
   const nextStatus = action === 'SUSPEND' ? 'suspended' : action === 'DEACTIVATE' ? 'deactivated' : 'active';
@@ -1956,6 +2261,7 @@ app.post('/api/org/:orgId/members/:userId/status', authMiddleware, async (c) => 
 app.delete('/api/org/:orgId/members/:userId', authMiddleware, async (c) => {
   const { orgId, userId } = c.req.param();
   if (!isOrgAuthorized(c, orgId)) return c.json({ error: 'Forbidden' }, 403);
+  if (c.env.DB) await ensureAuthSchema(c.env.DB);
   await c.env.DB?.prepare('UPDATE users SET org_id=NULL WHERE id=? AND UPPER(org_id)=UPPER(?)').bind(userId, orgId).run();
   await c.env.DB?.prepare("UPDATE org_join_requests SET status='DISCONNECTED' WHERE user_id=? AND UPPER(org_id)=UPPER(?)").bind(userId, orgId).run().catch(() => {});
   await c.env.DB?.prepare('INSERT INTO audit_logs (id, actor, action, target_id, details, created_at) VALUES (?,?,?,?,?,?)')
@@ -1964,6 +2270,7 @@ app.delete('/api/org/:orgId/members/:userId', authMiddleware, async (c) => {
 });
 
 app.post('/api/user/org/disconnect', authMiddleware, async (c) => {
+  if (c.env.DB) await ensureAuthSchema(c.env.DB);
   const body: any = await c.req.json().catch(() => ({}));
   const authedUserId = String(c.get('userId') || '').trim();
   const isSuper = String(c.get('orgId') || '').toUpperCase() === 'SL-ADMIN-0000';
@@ -1984,16 +2291,26 @@ app.get('/api/org/:orgId/incidents', authMiddleware, async (c) => {
   const orgId = c.req.param('orgId');
   if (!isOrgAuthorized(c, orgId)) return c.json({ error: 'Forbidden' }, 403);
   if (!c.env.DB) return c.json([]);
+  await ensureAuthSchema(c.env.DB);
   const { results } = await c.env.DB.prepare(
-    'SELECT * FROM incidents WHERE UPPER(org_id)=UPPER(?) ORDER BY created_at DESC LIMIT 100'
-  ).bind(orgId).all();
-  return c.json(results);
+    `SELECT i.*, u.username AS user_username, u.full_name AS user_full_name, u.phone AS user_phone
+     FROM incidents i
+     LEFT JOIN users u ON u.id = i.user_id
+     WHERE UPPER(i.org_id)=UPPER(?)
+     ORDER BY i.created_at DESC LIMIT 100`
+  ).bind(orgId).all().catch(() => ({ results: [] }));
+  return c.json(results || []);
 });
 
 app.post('/api/org/:orgId/incidents/:id/resolve', authMiddleware, async (c) => {
   const { orgId, id } = c.req.param();
   if (!isOrgAuthorized(c, orgId)) return c.json({ error: 'Forbidden' }, 403);
+  if (c.env.DB) await ensureAuthSchema(c.env.DB);
+  const row: any = await c.env.DB!.prepare('SELECT user_id FROM incidents WHERE id=? AND UPPER(org_id)=UPPER(?)').bind(id, orgId).first().catch(() => null);
   await c.env.DB!.prepare('UPDATE incidents SET resolved=1 WHERE id=? AND UPPER(org_id)=UPPER(?)').bind(id, orgId).run();
+  if (row?.user_id) {
+    await c.env.DB!.prepare('UPDATE users SET sos_active=0 WHERE id=? AND UPPER(org_id)=UPPER(?)').bind(row.user_id, orgId).run().catch(() => {});
+  }
   return c.json({ ok: true });
 });
 

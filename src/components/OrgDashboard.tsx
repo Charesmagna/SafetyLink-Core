@@ -90,6 +90,7 @@ export const OrgDashboard: React.FC = () => {
   const [copiedOrgCode, setCopiedOrgCode] = useState(false);
   const [serverJoinRequests, setServerJoinRequests] = useState<any[]>([]);
   const [serverMembers, setServerMembers] = useState<any[]>([]);
+  const [serverIncidents, setServerIncidents] = useState<any[]>([]);
   const [refreshingMembers, setRefreshingMembers] = useState(false);
 
   const fetchOrgLiveRoster = async () => {
@@ -102,11 +103,14 @@ export const OrgDashboard: React.FC = () => {
     for (const base of bases) {
       const cleanBase = base.replace(/\/$/, '');
       try {
-        const [reqRes, memRes] = await Promise.all([
+        const [reqRes, memRes, incRes] = await Promise.all([
           fetch(`${cleanBase}/api/org/${encodeURIComponent(orgId)}/join-requests`, {
             headers: { Authorization: `Bearer ${token}` },
           }),
           fetch(`${cleanBase}/api/org/${encodeURIComponent(orgId)}/members`, {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+          fetch(`${cleanBase}/api/org/${encodeURIComponent(orgId)}/incidents`, {
             headers: { Authorization: `Bearer ${token}` },
           }),
         ]);
@@ -118,14 +122,39 @@ export const OrgDashboard: React.FC = () => {
           const membersData = await memRes.json();
           setServerMembers(Array.isArray(membersData) ? membersData : []);
         }
-        if (reqRes.ok || memRes.ok) break;
+        if (incRes.ok) {
+          const incidentsData = await incRes.json();
+          setServerIncidents(Array.isArray(incidentsData) ? incidentsData : []);
+        }
+        if (reqRes.ok || memRes.ok || incRes.ok) break;
       } catch {}
     }
     setRefreshingMembers(false);
   };
 
+  const handleResolveServerIncident = async (incidentId: string) => {
+    const orgId = currentOrg?.id;
+    const token = useAppStore.getState().token;
+    const customUrl = useAppStore.getState().customBackendUrl;
+    if (!orgId || !token) return;
+    setServerIncidents((prev) => prev.map((inc) => (inc.id === incidentId ? { ...inc, resolved: 1 } : inc)));
+    const bases = [customUrl, PRIMARY_BACKEND_URL, FALLBACK_BACKEND_URL].filter(Boolean) as string[];
+    for (const base of bases) {
+      const cleanBase = base.replace(/\/$/, '');
+      try {
+        const res = await fetch(`${cleanBase}/api/org/${encodeURIComponent(orgId)}/incidents/${encodeURIComponent(incidentId)}/resolve`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (res.ok) break;
+      } catch {}
+    }
+  };
+
   useEffect(() => {
     fetchOrgLiveRoster();
+    const timer = window.setInterval(fetchOrgLiveRoster, 15000);
+    return () => window.clearInterval(timer);
   }, [currentOrg?.id, activeSubTab, isResponder]);
   
   // Roster detailed editor state
@@ -176,6 +205,9 @@ export const OrgDashboard: React.FC = () => {
       if (idx >= 0) {
         merged[idx] = {
           ...merged[idx],
+          fullName: sm.full_name || merged[idx].fullName,
+          phone: sm.phone || merged[idx].phone,
+          email: sm.email || merged[idx].email,
           status: sm.status || merged[idx].status || 'active',
           lastSeen: sm.last_seen || merged[idx].lastSeen,
           lat: sm.lat ?? merged[idx].lat,
@@ -187,7 +219,7 @@ export const OrgDashboard: React.FC = () => {
         merged.push({
           id: sm.id,
           username: sm.username || sm.email || sm.id,
-          fullName: sm.username || sm.email || 'Connected Member',
+          fullName: sm.full_name || sm.username || sm.email || 'Connected Member',
           phone: sm.phone || '',
           email: sm.email || '',
           role: sm.role || 'Community Member',
@@ -219,16 +251,29 @@ export const OrgDashboard: React.FC = () => {
     return users.filter(u => u.referredByCode?.toUpperCase() === upperCode);
   }, [users, activeReferralCode]);
 
-  // Active panic alerts triggered by people in this organization
+  // Active panic alerts triggered by people in this organization (local + live server incidents)
   const activeOrgPanics = useMemo(() => {
     if (!currentOrg) return [];
     const orgUserIds = new Set(registeredStudents.map(s => s.username.toLowerCase()));
-    return panicEvents.filter(p => 
-      p.status !== 'RESOLVED' && 
-      (p.description.toLowerCase().includes(currentOrg.name.toLowerCase()) || 
+    const localPanics = panicEvents.filter(p =>
+      p.status !== 'RESOLVED' &&
+      (p.description.toLowerCase().includes(currentOrg.name.toLowerCase()) ||
        orgUserIds.has(p.description.split(' ').pop()?.toLowerCase() || ''))
     );
-  }, [panicEvents, currentOrg?.name, registeredStudents]);
+    const seenIds = new Set(localPanics.map(p => p.id));
+    const remotePanics = serverIncidents
+      .filter((inc) => !inc.resolved && !seenIds.has(inc.id))
+      .map((inc) => ({
+        id: String(inc.id),
+        status: 'ACTIVE' as const,
+        description: `Live SOS from ${inc.user_full_name || inc.user_username || inc.user_id || 'Subscriber'}${inc.user_phone ? ` (${inc.user_phone})` : ''}`,
+        timestamp: Number(inc.created_at || Date.now()),
+        lat: typeof inc.lat === 'number' ? inc.lat : undefined,
+        lng: typeof inc.lng === 'number' ? inc.lng : undefined,
+        isRemoteServerIncident: true,
+      }));
+    return [...remotePanics, ...localPanics];
+  }, [panicEvents, serverIncidents, currentOrg?.name, registeredStudents]);
 
   if (!currentOrg) return null;
 
@@ -330,7 +375,7 @@ export const OrgDashboard: React.FC = () => {
     <div className="sl-app-shell h-[100dvh] bg-slate-50 dark:bg-[#071124] text-slate-900 dark:text-slate-100 flex flex-col font-sans overflow-hidden relative">
       {/* Active Org Alerts Banner */}
       {activeOrgPanics.length > 0 && (
-        <div className="w-full bg-red-600 text-white text-xs font-bold text-center py-2 px-4 tracking-wide uppercase flex items-center justify-center gap-3 relative z-50 shrink-0">
+        <div className="w-full bg-red-600 text-white text-xs font-bold text-center py-2 px-4 tracking-wide uppercase flex flex-wrap items-center justify-center gap-3 relative z-50 shrink-0">
           <span>Active SOS Alert from Assigned Subscriber ({activeOrgPanics.length})</span>
           <button
             type="button"
@@ -339,6 +384,15 @@ export const OrgDashboard: React.FC = () => {
           >
             Focus Map
           </button>
+          {(activeOrgPanics[0] as any)?.isRemoteServerIncident && (
+            <button
+              type="button"
+              onClick={() => handleResolveServerIncident(activeOrgPanics[0].id)}
+              className="bg-emerald-500/90 hover:bg-emerald-400 text-slate-950 px-2.5 py-0.5 rounded text-[11px] font-bold transition-colors"
+            >
+              Resolve Latest
+            </button>
+          )}
         </div>
       )}
 
