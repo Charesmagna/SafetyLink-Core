@@ -37,13 +37,16 @@ jobs:
           const ver = process.env.BUILD_VER;
           const runNum = Number(process.env.RUN_NUM);
           const now = new Date().toISOString();
+          const isBeta = process.env.REF_NAME === "beta";
           const out = {
             version: ver,
             buildNumber: runNum,
-            channel: process.env.REF_NAME === "beta" ? "beta" : "v1",
+            channel: isBeta ? "beta" : "v1",
             buildTime: now,
-            releaseName: `SafetyLink Core v${ver} (Official Stable v1)`,
-            apkUrl: "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/v1/safetylink.apk",
+            releaseName: isBeta ? `SafetyLink Core v${ver} (Beta Test Build)` : `SafetyLink Core v${ver} (Official Stable v1)`,
+            apkUrl: isBeta
+              ? "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/beta/safetylink.apk"
+              : "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/v1/safetylink.apk",
             githubApkUrl: `https://github.com/Charesmagna/SafetyLink-Core/releases/download/v${ver}/SafetyLink-v${ver}-Signed.apk`,
             liveWebUrl: "https://safetylink.online"
           };

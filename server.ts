@@ -4642,38 +4642,80 @@ Rules:
     });
   };
 
-  app.get("/api/admin/github/status", superAdminMiddleware, async (_req: any, res: any) => {
+  const resolveGithubTargetBranch = (raw: unknown): "main" | "beta" =>
+    String(raw || "").trim().toLowerCase() === "beta" ? "beta" : "main";
+
+  app.get("/api/admin/github/status", superAdminMiddleware, async (req: any, res: any) => {
     try {
+      const targetBranch = resolveGithubTargetBranch(req.query?.branch);
       const token = getServerGithubToken();
       if (!token) {
         return res.json({
           ok: true,
           tokenConfigured: false,
           repo: `${GH_PUBLISH_OWNER}/${GH_PUBLISH_REPO}`,
-          branch: GH_PUBLISH_BRANCH,
+          branch: targetBranch,
+          availableBranches: ["beta", "main"],
           changedFiles: [],
           message: "Add GITHUB_TOKEN (or GITHUB_PAT) in Settings → Secrets to enable 1-click server publishing.",
         });
       }
 
-      const refRes = await githubApiFetch(token, `/git/ref/heads/${GH_PUBLISH_BRANCH}`);
-      if (!refRes.ok) {
-        const errData: any = await refRes.json().catch(() => ({}));
-        return res.status(refRes.status === 401 ? 401 : 502).json({
+      // Always resolve main HEAD (used directly for main, and as clean diff/sync base for beta)
+      const mainRefRes = await githubApiFetch(token, `/git/ref/heads/${GH_PUBLISH_BRANCH}`);
+      if (!mainRefRes.ok) {
+        const errData: any = await mainRefRes.json().catch(() => ({}));
+        return res.status(mainRefRes.status === 401 ? 401 : 502).json({
           ok: false,
           tokenConfigured: true,
-          error: errData?.message || `GitHub ref lookup failed (HTTP ${refRes.status})`,
+          error: errData?.message || `GitHub ref lookup failed (HTTP ${mainRefRes.status})`,
         });
       }
-      const refData: any = await refRes.json();
-      const remoteHeadSha = String(refData?.object?.sha || "");
+      const mainRefData: any = await mainRefRes.json();
+      const mainHeadSha = String(mainRefData?.object?.sha || "");
 
-      const commitRes = await githubApiFetch(token, `/git/commits/${remoteHeadSha}`);
+      let branchExists = true;
+      let targetHeadSha = mainHeadSha;
+      let behindMain = false;
+
+      if (targetBranch === "beta") {
+        const betaRefRes = await githubApiFetch(token, `/git/ref/heads/beta`);
+        if (betaRefRes.ok) {
+          const betaRefData: any = await betaRefRes.json();
+          targetHeadSha = String(betaRefData?.object?.sha || "");
+          behindMain = Boolean(targetHeadSha && mainHeadSha && targetHeadSha !== mainHeadSha);
+        } else if (betaRefRes.status === 404) {
+          branchExists = false;
+          targetHeadSha = "";
+          behindMain = true;
+        } else {
+          const errData: any = await betaRefRes.json().catch(() => ({}));
+          return res.status(betaRefRes.status === 401 ? 401 : 502).json({
+            ok: false,
+            tokenConfigured: true,
+            error: errData?.message || `GitHub beta ref lookup failed (HTTP ${betaRefRes.status})`,
+          });
+        }
+      }
+
+      // Compare workspace against main's tree (or beta's tree if beta already equals main),
+      // so stale beta branches never flood the checklist with historical commits from main.
+      const baseCommitSha = targetBranch === "beta" && behindMain ? mainHeadSha : (targetHeadSha || mainHeadSha);
+      const commitRes = await githubApiFetch(token, `/git/commits/${baseCommitSha}`);
       if (!commitRes.ok) {
         return res.status(502).json({ ok: false, tokenConfigured: true, error: "Could not read remote HEAD commit." });
       }
       const commitData: any = await commitRes.json();
       const baseTreeSha = String(commitData?.tree?.sha || "");
+
+      let targetCommitMessage = String(commitData?.message || "").split("\n")[0];
+      if (targetBranch === "beta" && targetHeadSha && targetHeadSha !== baseCommitSha) {
+        const betaCommitRes = await githubApiFetch(token, `/git/commits/${targetHeadSha}`);
+        if (betaCommitRes.ok) {
+          const betaCommitData: any = await betaCommitRes.json();
+          targetCommitMessage = String(betaCommitData?.message || "").split("\n")[0];
+        }
+      }
 
       const treeRes = await githubApiFetch(token, `/git/trees/${baseTreeSha}?recursive=1`);
       if (!treeRes.ok) {
@@ -4707,9 +4749,13 @@ Rules:
         ok: true,
         tokenConfigured: true,
         repo: `${GH_PUBLISH_OWNER}/${GH_PUBLISH_REPO}`,
-        branch: GH_PUBLISH_BRANCH,
-        remoteHeadSha: remoteHeadSha.slice(0, 7),
-        remoteHeadMessage: String(commitData?.message || "").split("\n")[0],
+        branch: targetBranch,
+        availableBranches: ["beta", "main"],
+        branchExists,
+        behindMain,
+        mainHeadSha: mainHeadSha.slice(0, 7),
+        remoteHeadSha: (targetHeadSha || mainHeadSha).slice(0, 7),
+        remoteHeadMessage: targetCommitMessage,
         changedFiles,
         unchangedCount,
       });
@@ -4728,6 +4774,7 @@ Rules:
         });
       }
 
+      const targetBranch = resolveGithubTargetBranch(req.body?.branch);
       const baseCommitMessage = String(req.body?.commitMessage || "Publish verified SafetyLink workspace updates")
         .replace(/[\r\n]+/g, " ")
         .trim()
@@ -4739,18 +4786,39 @@ Rules:
       const channelSuffix = reqChannels ? formatChannelCommitSuffix(reqChannels) : "";
       const commitMessage = `${baseCommitMessage}${channelSuffix}`.slice(0, 240);
 
-      const refRes = await githubApiFetch(token, `/git/ref/heads/${GH_PUBLISH_BRANCH}`);
-      if (!refRes.ok) {
-        const errData: any = await refRes.json().catch(() => ({}));
-        return res.status(refRes.status === 401 ? 401 : 502).json({
+      // Resolve main HEAD
+      const mainRefRes = await githubApiFetch(token, `/git/ref/heads/${GH_PUBLISH_BRANCH}`);
+      if (!mainRefRes.ok) {
+        const errData: any = await mainRefRes.json().catch(() => ({}));
+        return res.status(mainRefRes.status === 401 ? 401 : 502).json({
           ok: false,
           error: errData?.message || `Unable to read ${GH_PUBLISH_BRANCH} ref`,
         });
       }
-      const refData: any = await refRes.json();
-      const parentSha = String(refData?.object?.sha || "");
+      const mainRefData: any = await mainRefRes.json();
+      const mainHeadSha = String(mainRefData?.object?.sha || "");
 
-      const commitRes = await githubApiFetch(token, `/git/commits/${parentSha}`);
+      let betaHeadSha = "";
+      let betaExists = false;
+      if (targetBranch === "beta") {
+        const betaRefRes = await githubApiFetch(token, `/git/ref/heads/beta`);
+        if (betaRefRes.ok) {
+          const betaRefData: any = await betaRefRes.json();
+          betaHeadSha = String(betaRefData?.object?.sha || "");
+          betaExists = Boolean(betaHeadSha);
+        } else if (betaRefRes.status !== 404) {
+          const errData: any = await betaRefRes.json().catch(() => ({}));
+          return res.status(betaRefRes.status === 401 ? 401 : 502).json({
+            ok: false,
+            error: errData?.message || "Unable to read beta ref",
+          });
+        }
+      }
+
+      const syncBetaFromMain = targetBranch === "beta" && (!betaExists || betaHeadSha !== mainHeadSha);
+      const treeSourceCommitSha = targetBranch === "beta" && syncBetaFromMain ? mainHeadSha : (betaHeadSha || mainHeadSha);
+
+      const commitRes = await githubApiFetch(token, `/git/commits/${treeSourceCommitSha}`);
       if (!commitRes.ok) return res.status(502).json({ ok: false, error: "Failed to read parent commit." });
       const parentCommit: any = await commitRes.json();
       const baseTreeSha = String(parentCommit?.tree?.sha || "");
@@ -4781,7 +4849,7 @@ Rules:
             filesToPublish.push({ path: p, absPath: entry.absPath });
           }
         }
-      } else {
+      } else if (!requestedPaths) {
         for (const [relPath, entry] of localFiles.entries()) {
           if (remoteShaMap.get(relPath) !== entry.sha) {
             filesToPublish.push({ path: relPath, absPath: entry.absPath });
@@ -4789,13 +4857,14 @@ Rules:
         }
       }
 
-      if (filesToPublish.length === 0) {
+      if (filesToPublish.length === 0 && !syncBetaFromMain) {
         return res.json({
           ok: true,
           upToDate: true,
-          commitSha: parentSha.slice(0, 7),
+          branch: targetBranch,
+          commitSha: (betaHeadSha || mainHeadSha).slice(0, 7),
           filesPublished: [],
-          message: "SafetyLink-Core main is already up to date with the selected files.",
+          message: `SafetyLink-Core (${targetBranch}) is already up to date with the selected files.`,
         });
       }
       if (filesToPublish.length > GH_MAX_FILES_PER_COMMIT) {
@@ -4805,48 +4874,61 @@ Rules:
         });
       }
 
-      const treeEntries: Array<{ path: string; mode: string; type: string; sha: string }> = [];
-      for (const item of filesToPublish) {
-        const contentB64 = fs.readFileSync(item.absPath).toString("base64");
-        const blobRes = await githubApiFetch(token, "/git/blobs", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content: contentB64, encoding: "base64" }),
-        });
-        if (!blobRes.ok) {
-          const errData: any = await blobRes.json().catch(() => ({}));
-          return res.status(502).json({
-            ok: false,
-            error: `Failed creating blob for ${item.path}: ${errData?.message || blobRes.status}`,
+      let finalTreeSha = baseTreeSha;
+      if (filesToPublish.length > 0) {
+        const treeEntries: Array<{ path: string; mode: string; type: string; sha: string }> = [];
+        for (const item of filesToPublish) {
+          const contentB64 = fs.readFileSync(item.absPath).toString("base64");
+          const blobRes = await githubApiFetch(token, "/git/blobs", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ content: contentB64, encoding: "base64" }),
+          });
+          if (!blobRes.ok) {
+            const errData: any = await blobRes.json().catch(() => ({}));
+            return res.status(502).json({
+              ok: false,
+              error: `Failed creating blob for ${item.path}: ${errData?.message || blobRes.status}`,
+            });
+          }
+          const blobData: any = await blobRes.json();
+          treeEntries.push({
+            path: item.path,
+            mode: "100644",
+            type: "blob",
+            sha: String(blobData.sha),
           });
         }
-        const blobData: any = await blobRes.json();
-        treeEntries.push({
-          path: item.path,
-          mode: "100644",
-          type: "blob",
-          sha: String(blobData.sha),
+
+        const newTreeRes = await githubApiFetch(token, "/git/trees", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ base_tree: baseTreeSha, tree: treeEntries }),
         });
+        if (!newTreeRes.ok) {
+          const errData: any = await newTreeRes.json().catch(() => ({}));
+          return res.status(502).json({ ok: false, error: errData?.message || "Failed creating Git tree" });
+        }
+        const newTreeData: any = await newTreeRes.json();
+        finalTreeSha = String(newTreeData.sha);
       }
 
-      const newTreeRes = await githubApiFetch(token, "/git/trees", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ base_tree: baseTreeSha, tree: treeEntries }),
-      });
-      if (!newTreeRes.ok) {
-        const errData: any = await newTreeRes.json().catch(() => ({}));
-        return res.status(502).json({ ok: false, error: errData?.message || "Failed creating Git tree" });
-      }
-      const newTreeData: any = await newTreeRes.json();
+      // For beta: if beta exists and differs from main, create a clean 2-parent merge commit [betaHeadSha, mainHeadSha]
+      // so refs/heads/beta fast-forwards without force-pushing and brings in 100% of main + workspace changes.
+      const parents =
+        targetBranch === "beta"
+          ? betaExists && betaHeadSha !== mainHeadSha
+            ? [betaHeadSha, mainHeadSha]
+            : [mainHeadSha]
+          : [mainHeadSha];
 
       const newCommitRes = await githubApiFetch(token, "/git/commits", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: commitMessage,
-          tree: String(newTreeData.sha),
-          parents: [parentSha],
+          tree: finalTreeSha,
+          parents,
         }),
       });
       if (!newCommitRes.ok) {
@@ -4856,17 +4938,29 @@ Rules:
       const newCommitData: any = await newCommitRes.json();
       const newCommitSha = String(newCommitData.sha);
 
-      const updateRefRes = await githubApiFetch(token, `/git/refs/heads/${GH_PUBLISH_BRANCH}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sha: newCommitSha, force: false }),
-      });
-      if (!updateRefRes.ok) {
-        const errData: any = await updateRefRes.json().catch(() => ({}));
-        return res.status(409).json({
-          ok: false,
-          error: errData?.message || "Failed to fast-forward main branch (remote may have changed; refresh and retry).",
+      if (targetBranch === "beta" && !betaExists) {
+        const createRefRes = await githubApiFetch(token, "/git/refs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ref: "refs/heads/beta", sha: newCommitSha }),
         });
+        if (!createRefRes.ok) {
+          const errData: any = await createRefRes.json().catch(() => ({}));
+          return res.status(502).json({ ok: false, error: errData?.message || "Failed creating beta branch." });
+        }
+      } else {
+        const updateRefRes = await githubApiFetch(token, `/git/refs/heads/${targetBranch}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sha: newCommitSha, force: false }),
+        });
+        if (!updateRefRes.ok) {
+          const errData: any = await updateRefRes.json().catch(() => ({}));
+          return res.status(409).json({
+            ok: false,
+            error: errData?.message || `Failed to fast-forward ${targetBranch} branch (remote may have changed; refresh and retry).`,
+          });
+        }
       }
 
       try {
@@ -4874,8 +4968,8 @@ Rules:
           sql: "INSERT INTO admin_audit_logs (action, target_id, details, created_at) VALUES (?, ?, ?, ?)",
           args: [
             "GITHUB_PUBLISH",
-            `${GH_PUBLISH_OWNER}/${GH_PUBLISH_REPO}@${newCommitSha.slice(0, 7)}`,
-            `Published ${filesToPublish.length} file(s): ${commitMessage}`,
+            `${GH_PUBLISH_OWNER}/${GH_PUBLISH_REPO}@${targetBranch}:${newCommitSha.slice(0, 7)}`,
+            `Published ${filesToPublish.length} file(s) to ${targetBranch}${syncBetaFromMain ? " (synced from main)" : ""}: ${commitMessage}`,
             Date.now(),
           ],
         });
@@ -4887,18 +4981,23 @@ Rules:
         await githubApiFetch(token, `/actions/workflows/deploy-worker.yml/dispatches`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ref: GH_PUBLISH_BRANCH }),
+          body: JSON.stringify({ ref: targetBranch }),
         }).catch(() => {});
       }
 
       return res.json({
         ok: true,
+        branch: targetBranch,
+        syncedFromMain: syncBetaFromMain,
         commitSha: newCommitSha.slice(0, 7),
         fullSha: newCommitSha,
         commitUrl: `https://github.com/${GH_PUBLISH_OWNER}/${GH_PUBLISH_REPO}/commit/${newCommitSha}`,
         filesPublished: filesToPublish.map((f) => f.path),
         channels: reqChannels || undefined,
-        message: `Published ${filesToPublish.length} file(s) to ${GH_PUBLISH_OWNER}/${GH_PUBLISH_REPO} (${GH_PUBLISH_BRANCH}).`,
+        message:
+          targetBranch === "beta" && syncBetaFromMain
+            ? `Synced main + published ${filesToPublish.length} file(s) to ${GH_PUBLISH_OWNER}/${GH_PUBLISH_REPO} (beta — Test APK channel).`
+            : `Published ${filesToPublish.length} file(s) to ${GH_PUBLISH_OWNER}/${GH_PUBLISH_REPO} (${targetBranch}).`,
       });
     } catch (e: any) {
       return res.status(500).json({ ok: false, error: e?.message || "GitHub publish failed" });
@@ -4914,8 +5013,11 @@ Rules:
           error: "Server GitHub token is not configured. Add GITHUB_TOKEN in Settings → Secrets.",
         });
       }
+      const targetBranch = resolveGithubTargetBranch(req.body?.branch);
       const requested: string[] = Array.isArray(req.body?.workflows) && req.body.workflows.length > 0
         ? req.body.workflows.map((w: any) => String(w || "").trim())
+        : targetBranch === "beta"
+        ? ["build-apk.yml"]
         : ["deploy-safetylink-web.yml", "deploy-worker.yml", "build-apk.yml"];
 
       const validWorkflows = requested.filter((w) => GH_ALLOWED_WORKFLOWS.has(w));
@@ -4928,12 +5030,12 @@ Rules:
         const r = await githubApiFetch(token, `/actions/workflows/${encodeURIComponent(wf)}/dispatches`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ref: GH_PUBLISH_BRANCH }),
+          body: JSON.stringify({ ref: targetBranch }),
         });
         results.push({ workflow: wf, ok: r.ok, status: r.status });
       }
       const allOk = results.every((r) => r.ok);
-      return res.status(allOk ? 200 : 207).json({ ok: allOk, results });
+      return res.status(allOk ? 200 : 207).json({ ok: allOk, branch: targetBranch, results });
     } catch (e: any) {
       return res.status(500).json({ ok: false, error: e?.message || "Workflow dispatch failed" });
     }
