@@ -265,7 +265,9 @@ public class SafetyFcmService extends FirebaseMessagingService {
         }
 
         NotificationCompat.Builder b = new NotificationCompat.Builder(this, LoudAlarmChannel.CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setSmallIcon(R.drawable.ic_stat_safetylink)
+            .setLargeIcon(android.graphics.BitmapFactory.decodeResource(getResources(), R.mipmap.ic_launcher))
+            .setColor(0xFFDC2626)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(new NotificationCompat.BigTextStyle().bigText(body))

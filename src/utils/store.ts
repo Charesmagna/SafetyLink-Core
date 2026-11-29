@@ -297,9 +297,9 @@ interface AppState {
   onlySystemSms: boolean;
   setOnlySystemSms: (value: boolean) => void;
   renameBleDevice: (macAddress: string, newFriendlyName: string) => void;
-  requestJoinOrganization: (userId: string, orgCode: string, selectedRole: string) => { success: boolean; error?: string };
-  approvePendingUser: (userId: string, requestId?: string) => void;
-  rejectPendingUser: (userId: string, requestId?: string) => void;
+  requestJoinOrganization: (userId: string, orgCode: string, selectedRole: string) => Promise<{ success: boolean; error?: string; orgName?: string }>;
+  approvePendingUser: (userId: string, requestId?: string) => Promise<void>;
+  rejectPendingUser: (userId: string, requestId?: string) => Promise<void>;
   disconnectFromOrganization: (userId?: string) => Promise<void>;
   disconnectOrgMember: (userId: string) => Promise<void>;
   setOrgMemberStatus: (userId: string, action: 'ACTIVATE' | 'SUSPEND' | 'DEACTIVATE') => Promise<void>;
@@ -724,7 +724,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   initMeshSync: () => {
     let unsubscribe: any = null;
     const state = get();
-    if (state.firestoreSync && state.currentUser) {
+    if (state.firestoreSync && state.currentUser && auth.currentUser) {
       const q = query(collection(db, 'users'), where('orgCode', '==', state.currentUser.orgCode || ''));
       unsubscribe = onSnapshot(q, (snapshot) => {
          const nodes: any[] = [];
@@ -1381,11 +1381,48 @@ export const useAppStore = create<AppState>((set, get) => ({
     setStoredJSON('sl_ble_devices', updatedDevices);
     get().addAuditLog('BLE', 'INFO', `iTag Renamed`, `Device ${macAddress} friendly name updated to "${newFriendlyName}"`);
   },
-  requestJoinOrganization: (userId, orgCode, selectedRole) => {
+  requestJoinOrganization: async (userId, orgCode, selectedRole) => {
     const cleanOrg = orgCode.toUpperCase().trim();
+    if (!cleanOrg) {
+      return { success: false, error: 'Please enter a valid Organization Code.' };
+    }
     const matchedOrg = get().organizations.find(o => o.id.toUpperCase() === cleanOrg);
     const currUser = get().currentUser;
     const targetUser = get().users.find(u => u.id === userId) || currUser;
+    const token = get().token;
+    let resolvedOrgName = matchedOrg?.name || cleanOrg;
+
+    // Persist join request to backend (authoritative server validation + org notification queue)
+    if (token && !get().demoMode) {
+      try {
+        const { response: res } = await fetchBackendApi(`/api/org/${encodeURIComponent(cleanOrg)}/join-requests`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`
+          },
+          body: JSON.stringify({
+            userId,
+            username: targetUser?.username || '',
+            fullName: targetUser?.fullName || '',
+            phone: targetUser?.phone || '',
+            email: targetUser?.email || '',
+            requestedRole: selectedRole
+          })
+        }, get().customBackendUrl);
+        const data = await res.json().catch(() => ({} as any));
+        if (!res.ok) {
+          return {
+            success: false,
+            error: data?.error || `Could not send join request to ${cleanOrg} (${res.status}).`
+          };
+        }
+        if (data?.orgName) resolvedOrgName = String(data.orgName);
+      } catch {
+        // Offline fallback: record locally so user isn't blocked when offline
+      }
+    }
+
     const updatedUsers = get().users.map(u => 
       u.id === userId ? { ...u, pendingOrgCode: cleanOrg, pendingRole: selectedRole as import("../types").UserRole } : u
     );
@@ -1398,30 +1435,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       setStoredJSON('sl_current_user', nextUser);
     }
 
-    // Persist join request to Cloudflare Worker backend (authoritative server approval queue)
-    const token = get().token;
-    if (token && cleanOrg) {
-      fetchBackendApi(`/api/org/${encodeURIComponent(cleanOrg)}/join-requests`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({
-          userId,
-          username: targetUser?.username || '',
-          fullName: targetUser?.fullName || '',
-          phone: targetUser?.phone || '',
-          email: targetUser?.email || '',
-          requestedRole: selectedRole
-        })
-      }, get().customBackendUrl).catch(() => {});
-    }
-
-    get().addAuditLog('SECURITY', 'INFO', 'Join Organization Requested', `User requested to join ${matchedOrg?.name || cleanOrg} (${cleanOrg}) as ${selectedRole}`);
-    return { success: true };
+    get().addAuditLog('SECURITY', 'INFO', 'Join Organization Requested', `User requested to join ${resolvedOrgName} (${cleanOrg}) as ${selectedRole}`);
+    return { success: true, orgName: resolvedOrgName };
   },
-  approvePendingUser: (userId, requestId) => {
+  approvePendingUser: async (userId, requestId) => {
     const userToApprove = get().users.find(u => u.id === userId);
     const orgId = userToApprove?.pendingOrgCode || get().currentOrg?.id || '';
     const approvedRole = userToApprove?.pendingRole || 'Community Member';
@@ -1437,18 +1454,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         set({ currentUser: nextUser });
         setStoredJSON('sl_current_user', nextUser);
       }
-      get().addAuditLog('SECURITY', 'INFO', 'User Join Approved', `User ${userToApprove.fullName} approved into Org ${orgId} as ${approvedRole}`);
+    }
+    if (orgId) {
+      get().addAuditLog('SECURITY', 'INFO', 'User Join Approved', `User ${userToApprove?.fullName || userId} approved into Org ${orgId} as ${approvedRole}`);
     }
     const token = get().token;
     if (token && orgId) {
       const targetReqId = requestId || userId;
-      fetchBackendApi(`/api/org/${encodeURIComponent(orgId)}/join-requests/${encodeURIComponent(targetReqId)}/approve`, {
+      await fetchBackendApi(`/api/org/${encodeURIComponent(orgId)}/join-requests/${encodeURIComponent(targetReqId)}/approve`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${token}` }
       }, get().customBackendUrl).catch(() => {});
     }
   },
-  rejectPendingUser: (userId, requestId) => {
+  rejectPendingUser: async (userId, requestId) => {
     const userToReject = get().users.find(u => u.id === userId);
     const orgId = userToReject?.pendingOrgCode || get().currentOrg?.id || '';
     if (userToReject) {
@@ -1463,12 +1482,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         set({ currentUser: nextUser });
         setStoredJSON('sl_current_user', nextUser);
       }
-      get().addAuditLog('SECURITY', 'WARN', 'User Join Rejected', `User ${userToReject.fullName} was rejected from pending Org join`);
+    }
+    if (orgId) {
+      get().addAuditLog('SECURITY', 'WARN', 'User Join Rejected', `User ${userToReject?.fullName || userId} was rejected from pending Org join`);
     }
     const token = get().token;
     if (token && orgId) {
       const targetReqId = requestId || userId;
-      fetchBackendApi(`/api/org/${encodeURIComponent(orgId)}/join-requests/${encodeURIComponent(targetReqId)}/reject`, {
+      await fetchBackendApi(`/api/org/${encodeURIComponent(orgId)}/join-requests/${encodeURIComponent(targetReqId)}/reject`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${token}` }
       }, get().customBackendUrl).catch(() => {});
@@ -2487,16 +2508,21 @@ export const useAppStore = create<AppState>((set, get) => ({
         userData,
       ];
 
+      const matchedGoogleOrg = userData.orgCode
+        ? (get().organizations.find(o => o.id.toUpperCase() === userData.orgCode!.toUpperCase()) || ({ id: userData.orgCode, name: userData.orgCode } as any))
+        : null;
+
       set({
         currentUser: userData,
         token: sessionToken || 'google-firebase-session',
         superAdminActive: false,
         demoMode: false,
-        currentOrg: userData.orgCode ? { id: userData.orgCode, name: userData.orgCode } as any : null,
+        currentOrg: matchedGoogleOrg,
         users: nextUsers,
       });
       setStoredJSON('sl_jwt_token', sessionToken || 'google-firebase-session');
       setStoredJSON('sl_current_user', userData);
+      setStoredJSON('sl_current_org', matchedGoogleOrg);
       setStoredJSON('sl_super_admin', false);
       setStoredJSON('sl_demo_mode', false);
       setStoredJSON('sl_users', nextUsers);

@@ -1,6 +1,6 @@
 import WorkspaceIntegrations from "./WorkspaceIntegrations";
 import OrgWarRoom from "./OrgWarRoom";
-import React, { Suspense, lazy, useState, useMemo, useEffect } from 'react';
+import React, { Suspense, lazy, useState, useMemo, useEffect, useRef } from 'react';
 import { SceneErrorBoundary } from './three/SceneErrorBoundary';
 
 const TacticalCampus3DScene = lazy(() => import('./three/TacticalCampus3DScene'));
@@ -47,6 +47,7 @@ import {
   Check,
   Globe,
   Box,
+  Bell,
 } from 'lucide-react';
 
 export const OrgDashboard: React.FC = () => {
@@ -92,16 +93,47 @@ export const OrgDashboard: React.FC = () => {
   const [serverMembers, setServerMembers] = useState<any[]>([]);
   const [serverIncidents, setServerIncidents] = useState<any[]>([]);
   const [refreshingMembers, setRefreshingMembers] = useState(false);
+  const seenJoinRequestIdsRef = useRef<Set<string>>(new Set());
+  const joinPollInitializedRef = useRef(false);
+
+  const playJoinNotificationChime = () => {
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(880, ctx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(1174.66, ctx.currentTime + 0.14);
+      gain.gain.setValueAtTime(0.08, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.3);
+      setTimeout(() => ctx.close().catch(() => {}), 400);
+    } catch {}
+  };
+
+  const getApiBases = (): string[] => {
+    const customUrl = useAppStore.getState().customBackendUrl;
+    const isNative = Capacitor.isNativePlatform();
+    const list: string[] = [];
+    if (customUrl) list.push(customUrl.replace(/\/$/, ''));
+    if (!isNative) list.push('');
+    list.push(PRIMARY_BACKEND_URL.replace(/\/$/, ''));
+    list.push(FALLBACK_BACKEND_URL.replace(/\/$/, ''));
+    return list;
+  };
 
   const fetchOrgLiveRoster = async () => {
     const orgId = currentOrg?.id;
     const token = useAppStore.getState().token;
-    const customUrl = useAppStore.getState().customBackendUrl;
     if (!orgId || !token || isResponder) return;
     setRefreshingMembers(true);
-    const bases = [customUrl, PRIMARY_BACKEND_URL, FALLBACK_BACKEND_URL].filter(Boolean) as string[];
-    for (const base of bases) {
-      const cleanBase = base.replace(/\/$/, '');
+    const bases = getApiBases();
+    for (const cleanBase of bases) {
       try {
         const [reqRes, memRes, incRes] = await Promise.all([
           fetch(`${cleanBase}/api/org/${encodeURIComponent(orgId)}/join-requests`, {
@@ -116,7 +148,30 @@ export const OrgDashboard: React.FC = () => {
         ]);
         if (reqRes.ok) {
           const data = await reqRes.json();
-          setServerJoinRequests(Array.isArray(data?.requests) ? data.requests : []);
+          const incoming: any[] = Array.isArray(data?.requests) ? data.requests : [];
+          setServerJoinRequests(incoming);
+
+          // Notify organization admin whenever new pending join requests arrive
+          const unseen = incoming.filter((r) => {
+            const key = String(r.id || r.user_id || '');
+            return key && !seenJoinRequestIdsRef.current.has(key);
+          });
+          if (unseen.length > 0) {
+            unseen.forEach((r) => seenJoinRequestIdsRef.current.add(String(r.id || r.user_id)));
+            const newest = unseen[0];
+            const applicantName = newest.full_name || newest.username || 'A SafetyLink member';
+            const applicantRole = newest.requested_role || 'Community Member';
+            const msg =
+              unseen.length === 1
+                ? `New Join Request: ${applicantName} wants to join ${currentOrg.name} as ${applicantRole}`
+                : `${unseen.length} new member join requests awaiting your approval in ${currentOrg.name}`;
+            useAppStore.getState().addToast(msg, 'warn');
+            useAppStore.getState().addAuditLog('SECURITY', 'INFO', 'New Member Join Notification', msg);
+            if (joinPollInitializedRef.current) {
+              playJoinNotificationChime();
+            }
+          }
+          joinPollInitializedRef.current = true;
         }
         if (memRes.ok) {
           const membersData = await memRes.json();
@@ -135,12 +190,10 @@ export const OrgDashboard: React.FC = () => {
   const handleResolveServerIncident = async (incidentId: string) => {
     const orgId = currentOrg?.id;
     const token = useAppStore.getState().token;
-    const customUrl = useAppStore.getState().customBackendUrl;
     if (!orgId || !token) return;
     setServerIncidents((prev) => prev.map((inc) => (inc.id === incidentId ? { ...inc, resolved: 1 } : inc)));
-    const bases = [customUrl, PRIMARY_BACKEND_URL, FALLBACK_BACKEND_URL].filter(Boolean) as string[];
-    for (const base of bases) {
-      const cleanBase = base.replace(/\/$/, '');
+    const bases = getApiBases();
+    for (const cleanBase of bases) {
       try {
         const res = await fetch(`${cleanBase}/api/org/${encodeURIComponent(orgId)}/incidents/${encodeURIComponent(incidentId)}/resolve`, {
           method: 'POST',
@@ -152,8 +205,13 @@ export const OrgDashboard: React.FC = () => {
   };
 
   useEffect(() => {
+    seenJoinRequestIdsRef.current.clear();
+    joinPollInitializedRef.current = false;
+  }, [currentOrg?.id]);
+
+  useEffect(() => {
     fetchOrgLiveRoster();
-    const timer = window.setInterval(fetchOrgLiveRoster, 15000);
+    const timer = window.setInterval(fetchOrgLiveRoster, 10000);
     return () => window.clearInterval(timer);
   }, [currentOrg?.id, activeSubTab, isResponder]);
   
@@ -462,9 +520,10 @@ export const OrgDashboard: React.FC = () => {
             <button
               type="button"
               onClick={() => setActiveSubTab('roster')}
-              className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs font-bold hover:bg-amber-100 dark:hover:bg-amber-500/25 transition-colors tabular-nums"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-500/20 border border-amber-300 dark:border-amber-500/40 text-amber-800 dark:text-amber-200 text-xs font-bold hover:bg-amber-100 dark:hover:bg-amber-500/30 transition-colors tabular-nums shadow-sm"
             >
-              <span>Pending Approvals</span>
+              <Bell size={13} className="text-amber-500 animate-pulse" />
+              <span className="hidden sm:inline">Join Requests</span>
               <span className="px-1.5 py-0.5 rounded bg-amber-500 text-white text-[10px] font-black">{pendingApprovalCount}</span>
             </button>
           )}
@@ -588,6 +647,34 @@ export const OrgDashboard: React.FC = () => {
           <main className="flex-1 overflow-y-auto min-h-0 min-w-0 bg-slate-50 dark:bg-[#071124]">
             <div className="max-w-6xl w-full mx-auto p-4 sm:p-6 space-y-5 relative z-10">
         
+        {/* Live Pending Member Join Notification Banner (visible across all tabs) */}
+        {pendingApprovalCount > 0 && !isResponder && activeSubTab !== 'roster' && (
+          <div className="p-3.5 bg-amber-500/10 border border-amber-500/30 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-left shadow-sm">
+            <div className="flex items-start gap-2.5">
+              <div className="w-8 h-8 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0 mt-0.5">
+                <Bell size={15} className="animate-pulse" />
+              </div>
+              <div>
+                <h4 className="text-xs font-black text-amber-400 uppercase font-mono tracking-wider">
+                  New Member Join Notification ({pendingApprovalCount})
+                </h4>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  {serverJoinRequests[0]
+                    ? `${serverJoinRequests[0].full_name || serverJoinRequests[0].username || 'A member'} requested to join ${currentOrg.name} as ${serverJoinRequests[0].requested_role || 'Community Member'}.`
+                    : `${pendingApprovalCount} member request(s) awaiting approval to link to ${currentOrg.id}.`}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('roster')}
+              className="px-3.5 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-mono font-black text-[10px] rounded-lg transition-colors uppercase tracking-wider shrink-0 cursor-pointer"
+            >
+              Review & Approve →
+            </button>
+          </div>
+        )}
+
         {/* Offline Queuing Synchronizer Alerts Banner */}
         {localOfflineQueue.length > 0 && (
           <div className="p-4 bg-amber-950/20 border border-amber-500/20 rounded-2xl flex justify-between items-center gap-3 text-left">
@@ -834,10 +921,11 @@ export const OrgDashboard: React.FC = () => {
                         <div className="flex gap-2 font-mono text-[9px] font-bold">
                           <button
                             type="button"
-                            onClick={() => {
-                              approvePendingUser(user.id, user.requestId);
+                            onClick={async () => {
+                              await approvePendingUser(user.id, user.requestId);
                               setServerJoinRequests(prev => prev.filter(r => r.id !== user.requestId && r.user_id !== user.id));
                               useAppStore.getState().addToast(`Approved membership for ${user.fullName}!`, "success");
+                              fetchOrgLiveRoster();
                             }}
                             className="flex-1 py-1.5 bg-cyan-600/20 hover:bg-cyan-600/35 text-cyan-400 border border-cyan-500/20 rounded-lg text-center uppercase tracking-wider cursor-pointer"
                           >
@@ -845,10 +933,11 @@ export const OrgDashboard: React.FC = () => {
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              rejectPendingUser(user.id, user.requestId);
+                            onClick={async () => {
+                              await rejectPendingUser(user.id, user.requestId);
                               setServerJoinRequests(prev => prev.filter(r => r.id !== user.requestId && r.user_id !== user.id));
                               useAppStore.getState().addToast(`Rejected join request from ${user.fullName}.`, "info");
+                              fetchOrgLiveRoster();
                             }}
                             className="flex-1 py-1.5 bg-red-950/25 hover:bg-red-950/45 text-red-400 border border-red-500/10 rounded-lg text-center uppercase tracking-wider cursor-pointer"
                           >

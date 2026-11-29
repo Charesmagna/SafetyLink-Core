@@ -1,11 +1,15 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
 import { NativeDispatchService } from '../services/NativeDispatchService';
 import { useAppStore } from '../utils/store';
 import { motion, AnimatePresence } from 'motion/react';
 import { SafetyLinkLogo } from './SafetyLinkLogo';
-import { Lock, ShieldAlert, X, AlertTriangle, Volume2, VolumeX, Video } from 'lucide-react';
+import { Lock, ShieldAlert, X, AlertTriangle, Volume2, VolumeX, Video, Search } from 'lucide-react';
 import { DistressVideoStream } from './DistressVideoStream';
 import { useEditorialStore } from '../utils/editorialStore';
+
+const SafetyIntelToolkit = lazy(() =>
+  import('./SafetyIntelToolkit').then((m) => ({ default: m.SafetyIntelToolkit }))
+);
 
 
 export const PanicButton: React.FC = () => {
@@ -15,6 +19,7 @@ export const PanicButton: React.FC = () => {
   const [pinError, setPinError] = useState(false);
   const [showDistressVideo, setShowDistressVideo] = useState(false);
   const [showZeroLinkHint, setShowZeroLinkHint] = useState(false);
+  const [showVerifyModal, setShowVerifyModal] = useState(false);
 
   
   const { 
@@ -531,10 +536,11 @@ export const PanicButton: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {/* Compact Blinking ZeroLink SIM / Offline Relay Toggle (replaces Test 5s) */}
+            {/* Compact Self-Flashing SIM Card Toggle (icon only, no circle, no text) */}
             <button
               type="button"
               data-testid="mission-control-ussd-toggle"
+              aria-label={dispatchSettings?.ussdEnabled !== false ? 'Offline SIM Relay Armed' : 'Offline SIM Relay Off'}
               onClick={() => {
                 const nextEnabled = !(dispatchSettings?.ussdEnabled !== false);
                 setDispatchSettings({ ussdEnabled: nextEnabled, preferFcmOnline: true });
@@ -542,52 +548,53 @@ export const PanicButton: React.FC = () => {
                 window.setTimeout(() => setShowZeroLinkHint(false), 4500);
                 useAppStore.getState().addToast(
                   nextEnabled
-                    ? 'ZeroLink Activated — Free zero-airtime offline USSD relay triggers loud FCM alarm + SMS.'
-                    : 'ZeroLink Off — Tap ZeroLink anytime to re-enable free zero-airtime offline alerts.',
+                    ? 'Offline SIM Relay Activated — Free zero-airtime USSD triggers loud FCM alarm + SMS.'
+                    : 'Offline SIM Relay Off — Tap the SIM icon anytime to re-enable.',
                   nextEnabled ? 'success' : 'warn'
                 );
               }}
               title={
                 dispatchSettings?.ussdEnabled !== false
-                  ? 'ZeroLink Activated: Zero-airtime offline USSD sends loud FCM alarm + SMS. Tap to toggle.'
-                  : 'ZeroLink Off: Tap to activate free zero-airtime offline USSD relay (FCM + SMS).'
+                  ? 'Offline SIM Relay Active: Free zero-airtime USSD sends loud FCM alarm + SMS. Tap to toggle.'
+                  : 'Offline SIM Relay Off: Tap to activate free zero-airtime offline emergency alerts.'
               }
-              className={`relative px-2.5 py-1.5 rounded-full flex items-center gap-1.5 border text-[9px] font-mono font-bold uppercase tracking-wider transition-all duration-300 cursor-pointer ${
+              className={`px-2.5 py-1.5 rounded-full flex items-center justify-center border transition-all duration-300 cursor-pointer ${
                 dispatchSettings?.ussdEnabled !== false
                   ? realOnline === false
                     ? 'bg-amber-500/15 border-amber-400/50 text-amber-300 shadow-[0_0_12px_rgba(245,158,11,0.3)]'
                     : 'bg-emerald-500/15 border-emerald-400/45 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.25)]'
-                  : 'bg-slate-900/60 border-red-500/35 text-slate-400 hover:border-red-400/60 hover:text-slate-200'
+                  : 'bg-slate-900/60 border-red-500/35 text-red-400/75 hover:border-red-400/60 hover:text-red-300'
               }`}
             >
-              {/* Blinking status dot — always visibly active/alert */}
-              <span className="relative flex h-2 w-2 shrink-0">
-                <span
-                  className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-80 ${
-                    dispatchSettings?.ussdEnabled !== false
-                      ? realOnline === false
-                        ? 'bg-amber-400'
-                        : 'bg-emerald-400'
-                      : 'bg-red-500/70'
-                  }`}
-                />
-                <span
-                  className={`relative inline-flex rounded-full h-2 w-2 ${
-                    dispatchSettings?.ussdEnabled !== false
-                      ? realOnline === false
-                        ? 'bg-amber-400'
-                        : 'bg-emerald-400'
-                      : 'bg-red-500'
-                  }`}
-                />
-              </span>
-              {/* Compact SIM Card icon */}
-              <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+              <svg
+                className={`w-4 h-4 shrink-0 ${
+                  dispatchSettings?.ussdEnabled !== false
+                    ? 'animate-[pulse_1.1s_ease-in-out_infinite]'
+                    : 'opacity-70'
+                }`}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
                 <path d="M7 2h7l5 5v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z" />
                 <rect x="9" y="12" width="6" height="6" rx="1" />
                 <path d="M12 12v6M9 15h6" />
               </svg>
-              <span>ZeroLink</span>
+            </button>
+
+            {/* Magnifying Glass Icon — Launches SafetyCheck */}
+            <button
+              type="button"
+              data-testid="mission-control-verify-btn"
+              aria-label="Open SafetyCheck"
+              title="SafetyCheck — Lookup & Reunification Tools"
+              onClick={() => setShowVerifyModal(true)}
+              className="px-2.5 py-1.5 rounded-full flex items-center justify-center border bg-cyan-500/10 border-cyan-400/35 text-cyan-300 hover:bg-cyan-500/20 hover:border-cyan-400/60 transition-all duration-300 cursor-pointer"
+            >
+              <Search className="w-3.5 h-3.5" />
             </button>
 
             <button
@@ -808,6 +815,56 @@ export const PanicButton: React.FC = () => {
           onCallEnd={() => setShowDistressVideo(false)}
         />
       )}
+
+      {/* SafetyCheck Modal (launched from Magnifying Glass icon) */}
+      <AnimatePresence>
+        {showVerifyModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[120] bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-4"
+          >
+            <motion.div
+              initial={{ scale: 0.96, y: 16 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={{ scale: 0.96, y: 16 }}
+              className="w-full max-w-5xl max-h-[92vh] bg-slate-50 dark:bg-[#071124] border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl flex flex-col overflow-hidden"
+            >
+              <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b1830] shrink-0">
+                <div className="flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-500">
+                    <Search className="w-4 h-4" />
+                  </div>
+                  <div className="text-left">
+                    <h3 className="text-base font-bold text-slate-900 dark:text-white tracking-tight">SafetyCheck</h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">Instant photo, person, link &amp; vehicle verification</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowVerifyModal(false)}
+                  aria-label="Close SafetyCheck"
+                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto p-4 sm:p-6 text-left">
+                <Suspense
+                  fallback={
+                    <div className="py-12 text-center text-sm text-slate-400">
+                      Loading SafetyCheck...
+                    </div>
+                  }
+                >
+                  <SafetyIntelToolkit />
+                </Suspense>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </motion.div>
   );
 };

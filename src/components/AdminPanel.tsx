@@ -339,6 +339,46 @@ export const AdminPanel: React.FC = () => {
     }
   };
 
+  const [liveTestBusy, setLiveTestBusy] = useState<'idle' | 'fcm' | 'smsgate' | 'both'>('idle');
+  const triggerLiveDiagnosticWorkflows = async (mode: 'fcm' | 'smsgate' | 'both') => {
+    if (!adminBearerToken) return;
+    const workflows =
+      mode === 'fcm'
+        ? ['test-fcm-auth.yml']
+        : mode === 'smsgate'
+        ? ['test-sms-gateway.yml']
+        : ['test-fcm-auth.yml', 'test-sms-gateway.yml'];
+    setLiveTestBusy(mode);
+    try {
+      const res = await fetch('/api/admin/github/dispatch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminBearerToken}`,
+        },
+        body: JSON.stringify({ workflows }),
+      });
+      const data = await res.json().catch(() => ({}));
+      const allOk = res.ok && Boolean(data?.ok);
+      addAuditLog(
+        'SYSTEM',
+        allOk ? 'INFO' : 'WARN',
+        allOk ? 'Live Diagnostic Tests Dispatched' : 'Live Diagnostic Dispatch Failed',
+        workflows.join(', ')
+      );
+      addToast(
+        allOk
+          ? `Dispatched live test workflow(s): ${workflows.join(', ')}`
+          : data?.error || 'Could not dispatch live test workflow(s).',
+        allOk ? 'success' : 'error'
+      );
+    } catch {
+      addToast('Network error dispatching live test workflows.', 'error');
+    } finally {
+      setLiveTestBusy('idle');
+    }
+  };
+
   // External Credentials Status state
   const [credsStatus, setCredsStatus] = useState<any>(null);
   const [checkingCreds, setCheckingCreds] = useState(false);
@@ -1091,6 +1131,35 @@ export const AdminPanel: React.FC = () => {
                             className="px-4 py-2.5 text-[10px] font-mono font-bold rounded-xl bg-purple-700 hover:bg-purple-600 disabled:bg-slate-800 disabled:text-slate-600 text-white uppercase transition-colors whitespace-nowrap"
                           >
                             {releaseStatus === 'triggering' ? 'TRIGGERING CI...' : '⚡ TRIGGER SELECTED CI'}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <span className="text-[9px] font-mono text-slate-400 uppercase font-bold">
+                            Live Delivery Tests:
+                          </span>
+                          <button
+                            type="button"
+                            disabled={liveTestBusy !== 'idle'}
+                            onClick={() => void triggerLiveDiagnosticWorkflows('fcm')}
+                            className="px-3 py-1.5 text-[10px] font-mono font-bold rounded-lg bg-cyan-950/70 hover:bg-cyan-900/70 border border-cyan-500/40 text-cyan-200 disabled:opacity-50 uppercase transition-colors cursor-pointer"
+                          >
+                            {liveTestBusy === 'fcm' ? 'Dispatching FCM...' : '🔔 Test FCM Auth'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={liveTestBusy !== 'idle'}
+                            onClick={() => void triggerLiveDiagnosticWorkflows('smsgate')}
+                            className="px-3 py-1.5 text-[10px] font-mono font-bold rounded-lg bg-amber-950/70 hover:bg-amber-900/70 border border-amber-500/40 text-amber-200 disabled:opacity-50 uppercase transition-colors cursor-pointer"
+                          >
+                            {liveTestBusy === 'smsgate' ? 'Dispatching SMSGate...' : '📲 Test SMSGate'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={liveTestBusy !== 'idle'}
+                            onClick={() => void triggerLiveDiagnosticWorkflows('both')}
+                            className="px-3 py-1.5 text-[10px] font-mono font-bold rounded-lg bg-emerald-950/70 hover:bg-emerald-900/70 border border-emerald-500/40 text-emerald-200 disabled:opacity-50 uppercase transition-colors cursor-pointer"
+                          >
+                            {liveTestBusy === 'both' ? 'Dispatching Both...' : '🚀 Run Both Live Tests'}
                           </button>
                         </div>
                       </div>

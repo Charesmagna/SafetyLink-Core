@@ -2402,14 +2402,14 @@ export const Settings: React.FC = () => {
 
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       if (!orgIdInput.trim()) {
                         useAppStore.getState().addToast("Please enter an Organization ID code.", "warn");
                         return;
                       }
-                      const res = requestJoinOrganization(currentUser.id, orgIdInput.toUpperCase().trim(), selectedJoinRole);
+                      const res = await requestJoinOrganization(currentUser.id, orgIdInput.toUpperCase().trim(), selectedJoinRole);
                       if (res.success) {
-                        useAppStore.getState().addToast(`Membership request as ${selectedJoinRole} submitted! Waiting for admin approval.`, "success");
+                        useAppStore.getState().addToast(`Membership request sent to ${res.orgName || orgIdInput.toUpperCase().trim()} as ${selectedJoinRole}. Organization notified!`, "success");
                         setOrgIdInput('');
                       } else {
                         useAppStore.getState().addToast(res.error || "Failed to submit membership request.", "error");

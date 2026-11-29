@@ -21,6 +21,7 @@ function getPanicQueue() {
 console.log("STARTING SERVER SCRIPT PID:", process.pid);
 import { createIncident, processPanicAlert } from "./src/services/panic-alert";
 import { evaluateAreaHotspots } from "./src/utils/crimeHotspots";
+import { executeDeepFindTool } from "./worker/src/deepfind";
 import { ussdRouter } from "./src/routes/ussd";
 import { r2Router } from "./src/routes/r2-media";
 import { createClient as createSupabaseClient } from "@supabase/supabase-js";
@@ -430,14 +431,14 @@ app.use(cors({
   };
 
   app.get("/api/releases/channels", async (_req, res) => {
-    res.setHeader("Cache-Control", "public, max-age=60");
+    res.setHeader("Cache-Control", "no-store");
     const now = Date.now();
     if (releaseChannelsCache && releaseChannelsCache.expiresAt > now) {
       return res.json(releaseChannelsCache.payload);
     }
 
     // Read local public/version.json as baseline fallback
-    let localVersion = "v1.1.1222";
+    let localVersion = "v1.1.1247";
     let localBuildTime = new Date().toISOString();
     let localApkUrl = "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk";
     try {
@@ -451,9 +452,9 @@ app.use(cors({
 
     let stableTag = localVersion;
     let stablePublishedAt = localBuildTime;
-    let stableSizeMb = 105.4;
+    let stableSizeMb = 105.2;
     let stableGithubUrl = `https://github.com/Charesmagna/SafetyLink-Core/releases/download/${localVersion}/SafetyLink-${localVersion}-Signed.apk`;
-    let testingTag = "v1.1.1207";
+    let testingTag = localVersion;
     let testingPublishedAt = localBuildTime;
     let testingGithubUrl = stableGithubUrl;
     let exeTag = "v1.1.750";
@@ -610,7 +611,7 @@ app.use(cors({
       recentReleases: recentReleases.slice(0, 6),
     };
 
-    releaseChannelsCache = { expiresAt: now + 180_000, payload };
+    releaseChannelsCache = { expiresAt: now + 30_000, payload };
     return res.json(payload);
   });
 
@@ -882,6 +883,7 @@ app.use(cors({
   const CUSTOMERS_BACKUP_FILE = path.join(process.cwd(), "data", "customers_backup.json");
   const USERS_BACKUP_FILE = path.join(process.cwd(), "data", "users_backup.json");
   const ORGS_BACKUP_FILE = path.join(process.cwd(), "data", "orgs_backup.json");
+  const JOIN_REQUESTS_BACKUP_FILE = path.join(process.cwd(), "data", "org_join_requests.json");
 
   const readPersistentJSON = (filePath: string, fallback: any = []) => {
     try {
@@ -2747,6 +2749,101 @@ Rules:
     }
   });
 
+  // --- SafetyLink Verification & Reunification Proxy (server-side secret only) ---
+  const intelLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { ok: false, error: "Verification rate limit reached (20 checks/min). Please wait a moment and try again." },
+  });
+
+  const resolveVerificationApiKey = (): string =>
+    (
+      process.env.SAFETYLINK_VERIFY_API_KEY ||
+      process.env.DEEPFIND_API_KEY ||
+      process.env.DFMA_API_KEY ||
+      process.env.DFMA1 ||
+      ""
+    ).trim();
+
+  app.get("/api/intel/status", (_req, res) => {
+    const configured = Boolean(resolveVerificationApiKey());
+    res.json({ ok: true, configured });
+  });
+
+  app.post("/api/intel/lookup", intelLimiter, async (req, res) => {
+    try {
+      const apiKey = resolveVerificationApiKey();
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const tool = String(body.tool || "").trim().toLowerCase();
+      const fileObj = body.file && typeof body.file === "object" ? body.file : undefined;
+      const result = await executeDeepFindTool(apiKey, {
+        tool,
+        params: body.params && typeof body.params === "object" ? body.params : {},
+        file: fileObj,
+      });
+
+      // Resilient fallback: if upstream AI photo geolocation has a temporary 5xx outage,
+      // analyze visible street signs, landmarks, architecture, and approximate area with Gemini Vision.
+      if (tool === "image-location" && result.status >= 500 && fileObj?.base64) {
+        try {
+          const genAI = initGemini();
+          const visionPrompt =
+            "You are a lawful emergency reunification & photo geolocation assistant. Examine this street or CCTV photo carefully for visible landmarks, street signs, business names, architecture, vegetation, road markings, or license plate regions. Return strict JSON only with keys: location (string, best estimate of place/area), nearestCity (string), country (string), confidence (string: High/Medium/Low), clues (string, concise visual observations), coordinates (object {lat:number,lng:number} or null if uncertain).";
+          const aiRes = await genAI.models.generateContent({
+            model: "gemini-4-hydrogen",
+            contents: [
+              {
+                role: "user",
+                parts: [
+                  { text: visionPrompt },
+                  {
+                    inlineData: {
+                      data: String(fileObj.base64).includes(",")
+                        ? String(fileObj.base64).split(",")[1]
+                        : String(fileObj.base64),
+                      mimeType: String(fileObj.mimeType || "image/jpeg"),
+                    },
+                  },
+                ],
+              },
+            ],
+            config: { responseMimeType: "application/json" },
+          });
+          const rawText = (aiRes.text || "").trim();
+          const parsed = rawText ? JSON.parse(rawText) : {};
+          const coords =
+            parsed?.coordinates &&
+            typeof parsed.coordinates.lat === "number" &&
+            typeof parsed.coordinates.lng === "number"
+              ? { lat: parsed.coordinates.lat, lng: parsed.coordinates.lng }
+              : null;
+          return res.status(200).json({
+            ok: true,
+            tool: "image-location",
+            data: {
+              location: parsed.location || "Visual analysis complete",
+              nearestCity: parsed.nearestCity || "Not clearly visible",
+              country: parsed.country || "Unknown",
+              confidence: parsed.confidence || "Low",
+              clues: parsed.clues || rawText,
+              ...(coords ? { latitude: coords.lat, longitude: coords.lng } : {}),
+            },
+            coordinates: coords,
+            fetchedAt: Date.now(),
+          });
+        } catch {
+          // Fall through to original upstream error if Gemini is unavailable
+        }
+      }
+
+      res.status(result.status).json(result.json);
+    } catch {
+      res.status(500).json({ ok: false, error: "SafetyCheck request failed." });
+    }
+  });
+
   // 2. Audio Transcription (gemini-3.5-transcribe) — accessibility & voice notes
   app.post("/api/gemini/transcribe", async (req, res) => {
     try {
@@ -3735,13 +3832,14 @@ Rules:
           );
         }
 
+        const rawUserLower = String(username || '').trim().toLowerCase();
         const isOrgAdminIntent = Boolean(org) && (
           !normUsername ||
           normUsername === 'admin' ||
           (org.org_code && org.org_code.toLowerCase() === normUsername) ||
-          (org.org_name && org.org_name.toLowerCase() === normUsername) ||
-          (org.name && org.name.toLowerCase() === normUsername) ||
-          (org.contact_email && org.contact_email.toLowerCase() === normUsername)
+          (org.org_name && (org.org_name.toLowerCase() === normUsername || org.org_name.toLowerCase() === rawUserLower)) ||
+          (org.name && (org.name.toLowerCase() === normUsername || org.name.toLowerCase() === rawUserLower)) ||
+          (org.contact_email && (org.contact_email.toLowerCase() === normUsername || org.contact_email.toLowerCase() === rawUserLower))
         );
 
         if (org && isOrgAdminIntent) {
@@ -3801,11 +3899,13 @@ Rules:
       }
 
       if (!matchedUser) {
+        const rawUserLower = String(username || '').trim().toLowerCase();
         const backupUsers = readPersistentJSON(USERS_BACKUP_FILE, []);
         const found = backupUsers.find((u: any) =>
-          (u.username && u.username.toLowerCase() === normUsername) ||
-          (u.name && u.name.toLowerCase() === normUsername) ||
-          (u.email && u.email.toLowerCase() === normUsername) ||
+          (u.username && (u.username.toLowerCase() === normUsername || u.username.toLowerCase() === rawUserLower)) ||
+          (u.name && (u.name.toLowerCase() === normUsername || u.name.toLowerCase() === rawUserLower)) ||
+          (u.fullName && (u.fullName.toLowerCase() === normUsername || u.fullName.toLowerCase() === rawUserLower)) ||
+          (u.email && (u.email.toLowerCase() === normUsername || u.email.toLowerCase() === rawUserLower)) ||
           (u.phone && u.phone === username)
         );
         if (found && found.password_hash && verifyPasswordHash(pass, String(found.password_hash))) {
@@ -3910,6 +4010,31 @@ Rules:
       };
       backupUsers.push(userRecord);
       writePersistentJSON(USERS_BACKUP_FILE, backupUsers);
+
+      // If registering with an organization code, notify the organization via pending join request
+      if (targetOrgCode) {
+        const joinReqs = readPersistentJSON(JOIN_REQUESTS_BACKUP_FILE, []);
+        const existsPending = joinReqs.some((r: any) =>
+          String(r.org_id || '').toUpperCase() === targetOrgCode &&
+          r.user_id === newUserId &&
+          r.status === 'PENDING'
+        );
+        if (!existsPending) {
+          joinReqs.unshift({
+            id: crypto.randomUUID(),
+            org_id: targetOrgCode,
+            user_id: newUserId,
+            username: finalUsername,
+            full_name: finalName,
+            phone: finalPhone,
+            email: finalEmail,
+            requested_role: finalRole,
+            status: 'PENDING',
+            created_at: Date.now(),
+          });
+          writePersistentJSON(JOIN_REQUESTS_BACKUP_FILE, joinReqs);
+        }
+      }
 
       const token = signSessionToken({ userId: newUserId, orgCode: targetOrgCode, role: finalRole });
 
@@ -4033,6 +4158,30 @@ Rules:
         backupUsers.push(record);
       }
       writePersistentJSON(USERS_BACKUP_FILE, backupUsers);
+
+      if (requestedOrgCode) {
+        const joinReqs = readPersistentJSON(JOIN_REQUESTS_BACKUP_FILE, []);
+        const existsPending = joinReqs.some((r: any) =>
+          String(r.org_id || '').toUpperCase() === requestedOrgCode &&
+          r.user_id === record.id &&
+          r.status === 'PENDING'
+        );
+        if (!existsPending) {
+          joinReqs.unshift({
+            id: crypto.randomUUID(),
+            org_id: requestedOrgCode,
+            user_id: record.id,
+            username: record.username || '',
+            full_name: record.fullName || record.name || '',
+            phone: record.phone || '',
+            email: record.email || '',
+            requested_role: record.role || 'Community Member',
+            status: 'PENDING',
+            created_at: Date.now(),
+          });
+          writePersistentJSON(JOIN_REQUESTS_BACKUP_FILE, joinReqs);
+        }
+      }
 
       const token = signSessionToken({ userId: record.id, orgCode: record.org_code || '', role: record.role || 'Community Member' });
       return res.json({
@@ -4222,6 +4371,8 @@ Rules:
     "build-electron.yml",
     "deploy-safetylink-web.yml",
     "deploy-worker.yml",
+    "test-fcm-auth.yml",
+    "test-sms-gateway.yml",
   ]);
   const GH_EXCLUDED_DIRS = new Set([
     "node_modules",
@@ -4647,7 +4798,10 @@ Rules:
         },
         providers: {
           fcm: Boolean(hasExplicitFcmCredentials),
-          smsgate: Boolean(process.env.SMSGATE_USERNAME && process.env.SMSGATE_PASSWORD),
+          smsgate: Boolean(
+            (process.env.SMSGATE_USERNAME || process.env.SMS_GATEWAY_CLOUD_USERNAME) &&
+            (process.env.SMSGATE_PASSWORD || process.env.SMS_GATEWAY_CLOUD_PASSWORD)
+          ),
           twilio: Boolean(TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN),
           vapi: Boolean(VAPI_PRIVATE_KEY),
           africasTalking: Boolean(AT_API_KEY),
@@ -5056,6 +5210,311 @@ Rules:
 
   app.post("/api/register-org", handleRegisterOrg);
   app.post("/api/auth/register-org", handleRegisterOrg);
+
+  // ── Organization Roster, Join Requests & Notifications (Worker parity) ──
+  const isServerOrgAuthorized = (req: any, targetOrgId: string): boolean => {
+    const paramOrg = String(targetOrgId || '').trim().toUpperCase();
+    if (!paramOrg) return false;
+    if (req.superAdmin) return true;
+    const tokenOrg = String(req.orgCode || req.orgId || '').trim().toUpperCase();
+    return Boolean(tokenOrg && (tokenOrg === paramOrg || tokenOrg === 'SL-ADMIN-0000'));
+  };
+
+  const findServerOrgByCode = async (orgCode: string): Promise<any | null> => {
+    const clean = String(orgCode || '').trim().toUpperCase();
+    if (!clean) return null;
+    try {
+      const orgRes = await db.execute({
+        sql: "SELECT * FROM organizations WHERE UPPER(org_code) = UPPER(?) LIMIT 1",
+        args: [clean]
+      });
+      if (orgRes.rows.length > 0) return orgRes.rows[0] as any;
+    } catch {}
+    const backupOrgs = readPersistentJSON(ORGS_BACKUP_FILE, []);
+    return backupOrgs.find((o: any) =>
+      String(o.org_code || o.id || '').trim().toUpperCase() === clean
+    ) || null;
+  };
+
+  app.get("/api/org/:orgId/members", authMiddleware, async (req: any, res: any) => {
+    try {
+      const orgId = String(req.params.orgId || '').trim().toUpperCase();
+      if (!isServerOrgAuthorized(req, orgId)) return res.status(403).json({ error: "Forbidden" });
+      const backupUsers = readPersistentJSON(USERS_BACKUP_FILE, []);
+      const members = backupUsers
+        .filter((u: any) => String(u.org_code || u.orgCode || '').trim().toUpperCase() === orgId)
+        .map((u: any) => ({
+          id: u.id,
+          username: u.username || u.name || '',
+          full_name: u.fullName || u.name || u.username || '',
+          email: u.email || '',
+          phone: u.phone || '',
+          role: u.role || 'Community Member',
+          status: u.status || 'active',
+          app_version: u.app_version || '1.1.1245',
+          device_model: u.device_model || '',
+          last_seen: u.last_seen || (u.created_at ? new Date(u.created_at).getTime() : Date.now()),
+          lat: u.lat ?? null,
+          lng: u.lng ?? null,
+          sos_active: u.sos_active ? 1 : 0,
+        }));
+      return res.json(members);
+    } catch (e: any) {
+      return res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.get("/api/org/:orgId/join-requests", authMiddleware, async (req: any, res: any) => {
+    try {
+      const orgId = String(req.params.orgId || '').trim().toUpperCase();
+      if (!isServerOrgAuthorized(req, orgId)) return res.status(403).json({ error: "Forbidden" });
+      const joinReqs = readPersistentJSON(JOIN_REQUESTS_BACKUP_FILE, []);
+      const pending = joinReqs
+        .filter((r: any) => String(r.org_id || '').trim().toUpperCase() === orgId && r.status === 'PENDING')
+        .sort((a: any, b: any) => Number(b.created_at || 0) - Number(a.created_at || 0));
+      return res.json({ requests: pending });
+    } catch (e: any) {
+      return res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post("/api/org/:orgId/join-requests", authMiddleware, async (req: any, res: any) => {
+    try {
+      const orgId = String(req.params.orgId || '').trim().toUpperCase();
+      if (!orgId) return res.status(400).json({ error: "Organization code is required" });
+      const orgRecord = await findServerOrgByCode(orgId);
+      if (!orgRecord) {
+        return res.status(404).json({
+          error: `Organization code "${orgId}" was not found. Please check the code with your organization administrator.`
+        });
+      }
+
+      const body = req.body || {};
+      const authedUserId = String(req.userId || '').trim();
+      const targetUserId = req.superAdmin
+        ? (String(body.userId || '').trim() || authedUserId || crypto.randomUUID())
+        : (authedUserId || crypto.randomUUID());
+      const requestedRole = String(body.requestedRole || 'Community Member').trim() || 'Community Member';
+      const now = Date.now();
+
+      const joinReqs = readPersistentJSON(JOIN_REQUESTS_BACKUP_FILE, []);
+      const existingIdx = joinReqs.findIndex((r: any) =>
+        String(r.org_id || '').trim().toUpperCase() === orgId &&
+        r.user_id === targetUserId &&
+        r.status === 'PENDING'
+      );
+      if (existingIdx >= 0) {
+        joinReqs[existingIdx] = {
+          ...joinReqs[existingIdx],
+          requested_role: requestedRole,
+          full_name: body.fullName || joinReqs[existingIdx].full_name || '',
+          phone: body.phone || joinReqs[existingIdx].phone || '',
+          email: body.email || joinReqs[existingIdx].email || '',
+          created_at: now,
+        };
+        writePersistentJSON(JOIN_REQUESTS_BACKUP_FILE, joinReqs);
+        return res.json({
+          ok: true,
+          id: joinReqs[existingIdx].id,
+          status: 'PENDING',
+          orgName: orgRecord.org_name || orgRecord.name || orgId,
+          notified: true,
+          duplicate: true,
+        });
+      }
+
+      const reqId = crypto.randomUUID();
+      joinReqs.unshift({
+        id: reqId,
+        org_id: orgId,
+        user_id: targetUserId,
+        username: String(body.username || '').trim(),
+        full_name: String(body.fullName || body.username || 'Member').trim(),
+        phone: String(body.phone || '').trim(),
+        email: String(body.email || '').trim(),
+        requested_role: requestedRole,
+        status: 'PENDING',
+        created_at: now,
+      });
+      writePersistentJSON(JOIN_REQUESTS_BACKUP_FILE, joinReqs);
+
+      try {
+        if (orgRecord.id && typeof orgRecord.id === 'number') {
+          await db.execute({
+            sql: "INSERT INTO events (org_id, type, user_name, description) VALUES (?, ?, ?, ?)",
+            args: [orgRecord.id, "JOIN_REQUEST", String(body.fullName || body.username || targetUserId), `Requested to join as ${requestedRole}`]
+          });
+        }
+      } catch {}
+
+      return res.json({
+        ok: true,
+        id: reqId,
+        status: 'PENDING',
+        orgName: orgRecord.org_name || orgRecord.name || orgId,
+        notified: true,
+      });
+    } catch (e: any) {
+      return res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post("/api/org/:orgId/join-requests/:requestId/approve", authMiddleware, async (req: any, res: any) => {
+    try {
+      const orgId = String(req.params.orgId || '').trim().toUpperCase();
+      const requestId = String(req.params.requestId || '').trim();
+      if (!isServerOrgAuthorized(req, orgId)) return res.status(403).json({ error: "Forbidden" });
+
+      const joinReqs = readPersistentJSON(JOIN_REQUESTS_BACKUP_FILE, []);
+      const idx = joinReqs.findIndex((r: any) =>
+        String(r.org_id || '').trim().toUpperCase() === orgId &&
+        (r.id === requestId || r.user_id === requestId)
+      );
+      if (idx < 0) return res.status(404).json({ error: "Join request not found" });
+
+      const reqRow = joinReqs[idx];
+      joinReqs[idx] = { ...reqRow, status: 'APPROVED', approved_at: Date.now() };
+      writePersistentJSON(JOIN_REQUESTS_BACKUP_FILE, joinReqs);
+
+      const backupUsers = readPersistentJSON(USERS_BACKUP_FILE, []);
+      let matched = false;
+      for (let i = 0; i < backupUsers.length; i++) {
+        if (backupUsers[i].id === reqRow.user_id || (reqRow.username && String(backupUsers[i].username || '').toLowerCase() === String(reqRow.username).toLowerCase())) {
+          backupUsers[i] = {
+            ...backupUsers[i],
+            org_code: orgId,
+            role: reqRow.requested_role || backupUsers[i].role || 'Community Member',
+          };
+          matched = true;
+          break;
+        }
+      }
+      if (!matched && reqRow.user_id) {
+        backupUsers.push({
+          id: reqRow.user_id,
+          username: reqRow.username || reqRow.user_id,
+          name: reqRow.full_name || reqRow.username || 'Member',
+          fullName: reqRow.full_name || reqRow.username || 'Member',
+          phone: reqRow.phone || '',
+          email: reqRow.email || '',
+          role: reqRow.requested_role || 'Community Member',
+          org_code: orgId,
+          status: 'active',
+          created_at: new Date().toISOString(),
+        });
+      }
+      writePersistentJSON(USERS_BACKUP_FILE, backupUsers);
+
+      return res.json({ ok: true, status: 'APPROVED', userId: reqRow.user_id });
+    } catch (e: any) {
+      return res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post("/api/org/:orgId/join-requests/:requestId/reject", authMiddleware, async (req: any, res: any) => {
+    try {
+      const orgId = String(req.params.orgId || '').trim().toUpperCase();
+      const requestId = String(req.params.requestId || '').trim();
+      if (!isServerOrgAuthorized(req, orgId)) return res.status(403).json({ error: "Forbidden" });
+
+      const joinReqs = readPersistentJSON(JOIN_REQUESTS_BACKUP_FILE, []);
+      let changed = false;
+      for (let i = 0; i < joinReqs.length; i++) {
+        if (String(joinReqs[i].org_id || '').trim().toUpperCase() === orgId && (joinReqs[i].id === requestId || joinReqs[i].user_id === requestId)) {
+          joinReqs[i] = { ...joinReqs[i], status: 'REJECTED', rejected_at: Date.now() };
+          changed = true;
+        }
+      }
+      if (changed) writePersistentJSON(JOIN_REQUESTS_BACKUP_FILE, joinReqs);
+      return res.json({ ok: true, status: 'REJECTED' });
+    } catch (e: any) {
+      return res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post("/api/org/:orgId/members/:userId/status", authMiddleware, async (req: any, res: any) => {
+    try {
+      const orgId = String(req.params.orgId || '').trim().toUpperCase();
+      const userId = String(req.params.userId || '').trim();
+      if (!isServerOrgAuthorized(req, orgId)) return res.status(403).json({ error: "Forbidden" });
+      const action = String(req.body?.action || 'ACTIVATE').toUpperCase();
+      const nextStatus = action === 'SUSPEND' ? 'suspended' : action === 'DEACTIVATE' ? 'deactivated' : 'active';
+      const backupUsers = readPersistentJSON(USERS_BACKUP_FILE, []);
+      for (let i = 0; i < backupUsers.length; i++) {
+        if (backupUsers[i].id === userId && String(backupUsers[i].org_code || '').toUpperCase() === orgId) {
+          backupUsers[i] = { ...backupUsers[i], status: nextStatus };
+        }
+      }
+      writePersistentJSON(USERS_BACKUP_FILE, backupUsers);
+      return res.json({ ok: true, userId, status: nextStatus });
+    } catch (e: any) {
+      return res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.delete("/api/org/:orgId/members/:userId", authMiddleware, async (req: any, res: any) => {
+    try {
+      const orgId = String(req.params.orgId || '').trim().toUpperCase();
+      const userId = String(req.params.userId || '').trim();
+      if (!isServerOrgAuthorized(req, orgId)) return res.status(403).json({ error: "Forbidden" });
+      const backupUsers = readPersistentJSON(USERS_BACKUP_FILE, []);
+      for (let i = 0; i < backupUsers.length; i++) {
+        if (backupUsers[i].id === userId && String(backupUsers[i].org_code || '').toUpperCase() === orgId) {
+          backupUsers[i] = { ...backupUsers[i], org_code: '' };
+        }
+      }
+      writePersistentJSON(USERS_BACKUP_FILE, backupUsers);
+      const joinReqs = readPersistentJSON(JOIN_REQUESTS_BACKUP_FILE, []);
+      for (let i = 0; i < joinReqs.length; i++) {
+        if (joinReqs[i].user_id === userId && String(joinReqs[i].org_id || '').toUpperCase() === orgId) {
+          joinReqs[i] = { ...joinReqs[i], status: 'DISCONNECTED' };
+        }
+      }
+      writePersistentJSON(JOIN_REQUESTS_BACKUP_FILE, joinReqs);
+      return res.json({ ok: true, userId, disconnected: true });
+    } catch (e: any) {
+      return res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post("/api/user/org/disconnect", authMiddleware, async (req: any, res: any) => {
+    try {
+      const authedUserId = String(req.userId || '').trim();
+      const requestedUserId = String(req.body?.userId || '').trim();
+      const userId = req.superAdmin ? (requestedUserId || authedUserId) : authedUserId;
+      if (!userId) return res.status(400).json({ error: "User identity required" });
+      const backupUsers = readPersistentJSON(USERS_BACKUP_FILE, []);
+      for (let i = 0; i < backupUsers.length; i++) {
+        if (backupUsers[i].id === userId) {
+          backupUsers[i] = { ...backupUsers[i], org_code: '' };
+        }
+      }
+      writePersistentJSON(USERS_BACKUP_FILE, backupUsers);
+      return res.json({ ok: true, disconnected: true });
+    } catch (e: any) {
+      return res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.get("/api/org/:orgId/incidents", authMiddleware, async (req: any, res: any) => {
+    try {
+      const orgId = String(req.params.orgId || '').trim().toUpperCase();
+      if (!isServerOrgAuthorized(req, orgId)) return res.status(403).json({ error: "Forbidden" });
+      return res.json([]);
+    } catch (e: any) {
+      return res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.post("/api/org/:orgId/incidents/:id/resolve", authMiddleware, async (req: any, res: any) => {
+    try {
+      const orgId = String(req.params.orgId || '').trim().toUpperCase();
+      if (!isServerOrgAuthorized(req, orgId)) return res.status(403).json({ error: "Forbidden" });
+      return res.json({ ok: true });
+    } catch (e: any) {
+      return res.status(500).json({ error: e.message });
+    }
+  });
 
   app.get("/api/users", authMiddleware, async (req: any, res) => {
     try {

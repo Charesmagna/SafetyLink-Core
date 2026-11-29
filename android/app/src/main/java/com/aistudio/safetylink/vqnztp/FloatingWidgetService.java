@@ -69,7 +69,8 @@ public class FloatingWidgetService extends Service {
         Notification notification = new NotificationCompat.Builder(this, "floating_widget_channel")
             .setContentTitle("SafetyLink Widget Active")
             .setContentText("Emergency controls overlay is active")
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setSmallIcon(R.drawable.ic_stat_safetylink)
+            .setColor(0xFF10B981)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .build();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

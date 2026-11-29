@@ -8,11 +8,78 @@ import { Smartphone, Users, MonitorSmartphone, Monitor, Globe, ShieldCheck, Zap,
 
 
 import { Link, useLocation } from 'react-router-dom';
+const ROUTE_SEO: Record<string, { title: string; description: string }> = {
+  '/': {
+    title: 'SafetyLink – Emergency Panic Button & Offline SOS App',
+    description:
+      "SafetyLink is South Africa's emergency panic button & offline SOS app. Trigger armed response, family alerts, BLE iTag keyfobs, live GPS, SMS & SafetyCheck.",
+  },
+  '/platform': {
+    title: 'SafetyLink Solutions – Armed Response, Estates & Campus Safety',
+    description:
+      'Discover SafetyLink command centers for security companies, residential estates, schools, corporates, and families with real-time GPS dispatch.',
+  },
+  '/hardware': {
+    title: 'SafetyLink BLE iTag Panic Button & Wearable SOS Hardware',
+    description:
+      'Pair physical Bluetooth iTag panic keyfobs directly with SafetyLink for instant discreet SOS alerts even when your phone screen is locked.',
+  },
+  '/pricing': {
+    title: 'SafetyLink Pricing – Family, Estate & Enterprise Safety Plans',
+    description:
+      'Affordable personal, family, residential estate, and security company SOS plans with offline SMS dispatch and 24/7 command monitoring.',
+  },
+  '/download': {
+    title: 'Download SafetyLink App – Android APK, Windows Desktop & Web',
+    description:
+      'Download the official SafetyLink Android APK and Windows Command Console for instant SOS panic alerts, BLE keyfob support, and offline SMS.',
+  },
+  '/technology': {
+    title: 'How SafetyLink Works – Zero-Airtime Offline SOS & GPS Dispatch',
+    description:
+      'Learn how SafetyLink delivers reliable distress alerts using native Android foreground services, offline SMS failover, BLE keyfobs, and live GPS.',
+  },
+  '/enterprise': {
+    title: 'SafetyLink Enterprise – Security Control Rooms & Fleet Dispatch',
+    description:
+      'Multi-tenant security operations deck with SL-ORG organization codes, instant join alerts, responder routing, and live audit trails.',
+  },
+};
+
 export function Layout({ children, onLogin, onRegisterUser, onRegisterOrg }) {
   const location = useLocation();
 
   useEffect(() => {
     window.scrollTo(0, 0);
+    const pathname = location.pathname || '/';
+    const seo = ROUTE_SEO[pathname] || ROUTE_SEO['/'];
+    document.title = seo.title;
+
+    const setMeta = (selector: string, attr: 'name' | 'property', key: string, content: string) => {
+      let el = document.querySelector(selector);
+      if (!el) {
+        el = document.createElement('meta');
+        el.setAttribute(attr, key);
+        document.head.appendChild(el);
+      }
+      el.setAttribute('content', content);
+    };
+
+    const canonicalUrl = `https://safetylink.online${pathname === '/' ? '/' : pathname}`;
+    setMeta('meta[name="description"]', 'name', 'description', seo.description);
+    setMeta('meta[property="og:title"]', 'property', 'og:title', seo.title);
+    setMeta('meta[property="og:description"]', 'property', 'og:description', seo.description);
+    setMeta('meta[property="og:url"]', 'property', 'og:url', canonicalUrl);
+    setMeta('meta[name="twitter:title"]', 'name', 'twitter:title', seo.title);
+    setMeta('meta[name="twitter:description"]', 'name', 'twitter:description', seo.description);
+
+    let canonical = document.querySelector('link[rel="canonical"]');
+    if (!canonical) {
+      canonical = document.createElement('link');
+      canonical.setAttribute('rel', 'canonical');
+      document.head.appendChild(canonical);
+    }
+    canonical.setAttribute('href', canonicalUrl);
   }, [location.pathname]);
 
   return (

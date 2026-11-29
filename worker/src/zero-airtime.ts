@@ -24,8 +24,52 @@ export interface ZeroEnv {
   SMSGATE_BASE_URL?: string;
   SMSGATE_DEVICE_ID?: string;
   SMSGATE_SIM_NUMBER?: string;
+  SMS_GATEWAY_API_URL?: string;
+  SMS_GATEWAY_CLOUD_USERNAME?: string;
+  SMS_GATEWAY_CLOUD_PASSWORD?: string;
+  SMS_GATEWAY_CLOUD_DEVICE_ID?: string;
+  SMS_GATEWAY_DEFAULT_SIM?: string;
+  SMS_GATEWAY_WEBHOOK_SIGNING_KEY?: string;
   RAIN_GATEWAY_MSISDN?: string;
   FCM_SERVICE_ACCOUNT?: string;
+}
+
+/**
+ * Normalizes any SMSGate URL (including `https://api.sms-gate.app/mobile/v1` from
+ * the Android app's Cloud Server screen or a local `:8080` gateway URL) into the
+ * exact messages endpoint (`.../3rdparty/v1/messages` for cloud, `.../messages` for local).
+ */
+export function normalizeSmsGateMessagesUrl(rawUrl?: string): string {
+  const fallback = 'https://api.sms-gate.app';
+  const trimmed = String(rawUrl || '').trim() || fallback;
+  const withoutTrailing = trimmed.replace(/\/+$/, '');
+  const stripped = withoutTrailing.replace(/\/(mobile\/v1|3rdparty\/v1(\/messages)?|messages)$/i, '');
+  const isLocalGateway = /^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)|:\d{4}$/i.test(stripped);
+  return isLocalGateway ? `${stripped}/messages` : `${stripped}/3rdparty/v1/messages`;
+}
+
+export function resolveSmsGateConfig(env: Partial<ZeroEnv> & Record<string, any>): {
+  configured: boolean;
+  username: string;
+  password: string;
+  messagesUrl: string;
+  deviceId: string;
+  simNumber?: number;
+} {
+  const username = String(env.SMSGATE_USERNAME || env.SMS_GATEWAY_CLOUD_USERNAME || '').trim();
+  const password = String(env.SMSGATE_PASSWORD || env.SMS_GATEWAY_CLOUD_PASSWORD || '').trim();
+  const baseUrl = String(env.SMSGATE_BASE_URL || env.SMS_GATEWAY_API_URL || 'https://api.sms-gate.app').trim();
+  const deviceId = String(env.SMSGATE_DEVICE_ID || env.SMS_GATEWAY_CLOUD_DEVICE_ID || '').trim();
+  const rawSim = String(env.SMSGATE_SIM_NUMBER || env.SMS_GATEWAY_DEFAULT_SIM || '').trim();
+  const parsedSim = /^[12]$/.test(rawSim) ? Number(rawSim) : undefined;
+  return {
+    configured: Boolean(username && password),
+    username,
+    password,
+    messagesUrl: normalizeSmsGateMessagesUrl(baseUrl),
+    deviceId,
+    simNumber: parsedSim,
+  };
 }
 
 const DEDUPE_MS = 5 * 60_000; // 5-minute strict cooldown per caller (prevents repeat PCM SMS bursts)
@@ -209,9 +253,8 @@ async function sendViaSmsGateOnce(env: ZeroEnv, to: string, smsBody: string): Pr
   detail?: string;
   retryable: boolean;
 }> {
-  const sgU = (env.SMSGATE_USERNAME || '').trim();
-  const sgP = (env.SMSGATE_PASSWORD || '').trim();
-  if (!sgU || !sgP) {
+  const cfg = resolveSmsGateConfig(env);
+  if (!cfg.configured) {
     return {
       to,
       channel: 'SMS',
@@ -222,18 +265,15 @@ async function sendViaSmsGateOnce(env: ZeroEnv, to: string, smsBody: string): Pr
       retryable: false,
     };
   }
-  const base = (env.SMSGATE_BASE_URL || 'https://api.sms-gate.app').replace(/\/+$/, '');
-  const simNumber = Math.max(1, Math.min(2, Number(env.SMSGATE_SIM_NUMBER || 1) || 1));
-  const deviceId = (env.SMSGATE_DEVICE_ID || '').trim();
   try {
-    const r = await fetch(`${base}/3rdparty/v1/messages`, {
+    const r = await fetch(cfg.messagesUrl, {
       method: 'POST',
-      headers: { Authorization: 'Basic ' + btoa(`${sgU}:${sgP}`), 'Content-Type': 'application/json' },
+      headers: { Authorization: 'Basic ' + btoa(`${cfg.username}:${cfg.password}`), 'Content-Type': 'application/json' },
       body: JSON.stringify({
         textMessage: { text: smsBody },
         phoneNumbers: [to],
-        ...(deviceId ? { deviceId } : {}),
-        simNumber,
+        ...(cfg.deviceId ? { deviceId: cfg.deviceId } : {}),
+        ...(cfg.simNumber ? { simNumber: cfg.simNumber } : {}),
         ttl: 1800,
         priority: 100,
       }),

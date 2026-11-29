@@ -11,6 +11,7 @@ import {
 } from '../utils/safetyProximity';
 import { AreaHotspotStatus } from '../utils/crimeHotspots';
 import { WebAdSlot } from './WebAdSlot';
+import { SafetyIntelToolkit } from './SafetyIntelToolkit';
 import {
   AlertTriangle,
   Bell,
@@ -141,6 +142,7 @@ export const SafetyFeed: React.FC<SafetyFeedProps> = ({ onOpenMap }) => {
   const [severityFilter, setSeverityFilter] = useState<'ALL' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL'>('ALL');
   const [timeFilter, setTimeFilter] = useState<'24h' | '7d' | '30d' | 'ALL'>('7d');
   const [activeApiOrigin, setActiveApiOrigin] = useState<string>('');
+  const [feedView, setFeedView] = useState<'FEED' | 'TOOLS'>('FEED');
   const [isReportModalOpen, setIsReportModalOpen] = useState(false);
   const [submittingReport, setSubmittingReport] = useState(false);
 
@@ -548,6 +550,18 @@ export const SafetyFeed: React.FC<SafetyFeedProps> = ({ onOpenMap }) => {
           )}
           <button
             type="button"
+            onClick={() => setFeedView((v) => (v === 'TOOLS' ? 'FEED' : 'TOOLS'))}
+            className={`min-h-[44px] px-3.5 py-2 text-xs font-bold rounded-xl border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+              feedView === 'TOOLS'
+                ? 'border-emerald-500 bg-emerald-600 text-white shadow-sm'
+                : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0d1b34] text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Search className="w-3.5 h-3.5" />
+            {feedView === 'TOOLS' ? 'Back to Live Alerts' : 'SafetyCheck'}
+          </button>
+          <button
+            type="button"
             onClick={() => {
               if (locationInfo?.displayLocation && !areaName) {
                 setAreaName(locationInfo.displayLocation);
@@ -561,6 +575,37 @@ export const SafetyFeed: React.FC<SafetyFeedProps> = ({ onOpenMap }) => {
           </button>
         </div>
       </div>
+
+      {/* Mode Switcher: Live Local Alerts vs SafetyCheck */}
+      <div className="flex items-center gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-[#071124] border border-slate-200 dark:border-slate-800 w-fit">
+        <button
+          type="button"
+          onClick={() => setFeedView('FEED')}
+          className={`min-h-[38px] px-4 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap ${
+            feedView === 'FEED'
+              ? 'bg-white dark:bg-[#0d1b34] text-slate-900 dark:text-white shadow-sm'
+              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+          }`}
+        >
+          Live Local Alerts
+        </button>
+        <button
+          type="button"
+          onClick={() => setFeedView('TOOLS')}
+          className={`min-h-[38px] px-4 py-1.5 text-xs font-bold rounded-lg transition-colors whitespace-nowrap ${
+            feedView === 'TOOLS'
+              ? 'bg-white dark:bg-[#0d1b34] text-slate-900 dark:text-white shadow-sm'
+              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+          }`}
+        >
+          SafetyCheck
+        </button>
+      </div>
+
+      {feedView === 'TOOLS' ? (
+        <SafetyIntelToolkit activeApiOrigin={activeApiOrigin} />
+      ) : (
+        <>
 
       {/* Location Lock & Area Switcher Bar */}
       <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0d1b34] space-y-3">
@@ -1120,6 +1165,8 @@ export const SafetyFeed: React.FC<SafetyFeedProps> = ({ onOpenMap }) => {
           })
         )}
       </div>
+        </>
+      )}
 
       {/* Report Incident Modal */}
       {isReportModalOpen && (

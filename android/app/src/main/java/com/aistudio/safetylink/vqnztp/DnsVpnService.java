@@ -226,7 +226,8 @@ public class DnsVpnService extends VpnService {
         return new Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("SafetyLink DNS Shield")
             .setContentText("DNS filtering active — ads, trackers & malware blocked")
-            .setSmallIcon(android.R.drawable.ic_lock_lock)
+            .setSmallIcon(R.drawable.ic_stat_safetylink)
+            .setColor(0xFF10B981)
             .setOngoing(true)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPending)
             .build();

@@ -46,26 +46,26 @@ const DEFAULT_CHANNELS: ReleaseChannelsData = {
   stable: {
     channel: 'v1',
     label: 'SafetyLink APK',
-    version: 'v1.1.1222',
-    buildNumber: 1222,
+    version: 'v1.1.1247',
+    buildNumber: 1247,
     apkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk',
-    githubAssetUrl: 'https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.1222/SafetyLink-v1.1.1222-Signed.apk',
-    sizeMb: 105.4,
-    publishedAt: '2026-11-27T14:14:16Z',
+    githubAssetUrl: 'https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.1247/SafetyLink-v1.1.1247-Signed.apk',
+    sizeMb: 105.2,
+    publishedAt: '2026-11-28T16:16:05Z',
     branch: 'main',
   },
   testing: {
     channel: 'beta',
     label: 'SafetyLink Beta',
-    version: 'v1.1.1207',
-    buildNumber: 1207,
+    version: 'v1.1.1247',
+    buildNumber: 1247,
     apkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/beta/safetylink.apk',
-    githubAssetUrl: 'https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.1207/SafetyLink-v1.1.1207-Signed.apk',
-    publishedAt: '2026-11-18T19:48:21Z',
+    githubAssetUrl: 'https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.1247/SafetyLink-v1.1.1247-Signed.apk',
+    publishedAt: '2026-11-28T16:16:05Z',
   },
-  sameBuildAsTesting: false,
+  sameBuildAsTesting: true,
   testingAhead: false,
-  parityNotice: 'SafetyLink APK v1.1.1222',
+  parityNotice: 'SafetyLink APK v1.1.1247',
   desktopExe: {
     version: 'v1.1.750',
     buildNumber: 750,
@@ -92,12 +92,14 @@ function normTag(v?: string | null, fallback = 'v1.1.1222'): string {
 }
 
 let cachedChannels: ReleaseChannelsData | null = null;
+let cachedAt = 0;
 let inflightPromise: Promise<ReleaseChannelsData> | null = null;
+const CACHE_TTL_MS = 30_000;
 
 async function fetchReleaseChannels(): Promise<ReleaseChannelsData> {
   // 1. Try server-side proxy first (caches GitHub Releases + Worker versions)
   try {
-    const res = await fetch('/api/releases/channels', { signal: AbortSignal.timeout(6000) });
+    const res = await fetch('/api/releases/channels', { cache: 'no-store', signal: AbortSignal.timeout(6000) });
     if (res.ok) {
       const data = await res.json();
       if (data?.stable?.version) {
@@ -244,15 +246,21 @@ export function useReleaseChannels(): ReleaseChannelsData {
 
   useEffect(() => {
     let active = true;
-    if (cachedChannels) {
+    const isFresh = cachedChannels && Date.now() - cachedAt < CACHE_TTL_MS;
+    if (isFresh && cachedChannels) {
       setData(cachedChannels);
       return;
     }
     if (!inflightPromise) {
-      inflightPromise = fetchReleaseChannels().then((resolved) => {
-        cachedChannels = resolved;
-        return resolved;
-      });
+      inflightPromise = fetchReleaseChannels()
+        .then((resolved) => {
+          cachedChannels = resolved;
+          cachedAt = Date.now();
+          return resolved;
+        })
+        .finally(() => {
+          inflightPromise = null;
+        });
     }
     inflightPromise.then((resolved) => {
       if (active) setData(resolved);

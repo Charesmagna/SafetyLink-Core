@@ -19,6 +19,7 @@ import {
   handleWorkerLiveSafetyFeed,
   resolveFreeNewsArticleUrl,
 } from './safety-feed';
+import { executeDeepFindTool } from './deepfind';
 // SafetyLink Cloudflare Worker — Full Backend
 // Hono framework, D1 database, all emergency dispatch routes
 
@@ -34,6 +35,7 @@ import {
   locatePcm,
   processPendingPcmRetries,
   recordGatewayHeartbeat,
+  resolveSmsGateConfig,
   syncProfile,
 } from './zero-airtime';
 
@@ -44,6 +46,10 @@ export interface Env {
   FCM_SERVICE_ACCOUNT?: string;
   FREENEWSAPI_KEY?: string;
   BIGDATACLOUD_API_KEY?: string;
+  SAFETYLINK_VERIFY_API_KEY?: string;
+  DEEPFIND_API_KEY?: string;
+  DFMA_API_KEY?: string;
+  DFMA1?: string;
   IOT_WEBHOOK_SECRET?: string;
   // Auth
   JWT_SECRET: string;
@@ -69,6 +75,14 @@ export interface Env {
   SMSGATE_USERNAME?: string;
   SMSGATE_PASSWORD?: string;
   SMSGATE_BASE_URL?: string;
+  SMSGATE_DEVICE_ID?: string;
+  SMSGATE_SIM_NUMBER?: string;
+  SMS_GATEWAY_API_URL?: string;
+  SMS_GATEWAY_CLOUD_USERNAME?: string;
+  SMS_GATEWAY_CLOUD_PASSWORD?: string;
+  SMS_GATEWAY_CLOUD_DEVICE_ID?: string;
+  SMS_GATEWAY_DEFAULT_SIM?: string;
+  SMS_GATEWAY_WEBHOOK_SIGNING_KEY?: string;
   // Paystack & PayFast
   PAYSTACK_SECRET_KEY: string;
   PAYSTACK_PUBLIC_KEY: string;
@@ -420,12 +434,19 @@ async function fireAllAlerts(
         results.push({ channel: 'SMS', provider: 'd1_dedupe_5m', to, ok: true, detail: `SMS suppressed: already sent to ${to} within last ${Math.round(cooldownMs / 60000)} minutes` });
       } else {
         let smsOk = false;
-        const sgUser = (env as any).SMSGATE_USERNAME, sgPass = (env as any).SMSGATE_PASSWORD;
-        if (sgUser && sgPass) {
-          smsOk = await attempt('SMS', 'smsgate', to, () => fetch(`${((env as any).SMSGATE_BASE_URL || 'https://api.sms-gate.app').replace(/\/+$/, '')}/3rdparty/v1/messages`, {
+        const sgCfg = resolveSmsGateConfig(env as any);
+        if (sgCfg.configured) {
+          smsOk = await attempt('SMS', 'smsgate', to, () => fetch(sgCfg.messagesUrl, {
             method: 'POST',
-            headers: { Authorization: 'Basic ' + btoa(`${sgUser}:${sgPass}`), 'Content-Type': 'application/json' },
-            body: JSON.stringify({ textMessage: { text: smsBody }, phoneNumbers: [to] }),
+            headers: { Authorization: 'Basic ' + btoa(`${sgCfg.username}:${sgCfg.password}`), 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              textMessage: { text: smsBody },
+              phoneNumbers: [to],
+              ...(sgCfg.deviceId ? { deviceId: sgCfg.deviceId } : {}),
+              ...(sgCfg.simNumber ? { simNumber: sgCfg.simNumber } : {}),
+              ttl: 1800,
+              priority: 100,
+            }),
           }));
         }
         if (!smsOk && twAuth && tw.from) smsOk = await attempt('SMS', 'twilio', to, () => twPost('Messages', { From: tw.from, To: to, Body: smsBody }));
@@ -760,6 +781,30 @@ app.get('/api/safety-feed/article/:uuid', async (c) => {
     return c.json({ ok: true, url: resolved.url, article: resolved.article });
   }
   return c.redirect(resolved.url, 302);
+});
+
+// ── SAFETYLINK VERIFICATION & REUNIFICATION PROXY (secret from Worker Env) ──
+const resolveWorkerVerifyKey = (env: Env): string =>
+  String(env.SAFETYLINK_VERIFY_API_KEY || env.DEEPFIND_API_KEY || env.DFMA_API_KEY || env.DFMA1 || '').trim();
+
+app.get('/api/intel/status', (c) => {
+  const configured = Boolean(resolveWorkerVerifyKey(c.env));
+  return c.json({ ok: true, configured });
+});
+
+app.post('/api/intel/lookup', async (c) => {
+  try {
+    const apiKey = resolveWorkerVerifyKey(c.env);
+    const body = (await c.req.json().catch(() => ({}))) as any;
+    const result = await executeDeepFindTool(apiKey, {
+      tool: String(body?.tool || ''),
+      params: body?.params && typeof body.params === 'object' ? body.params : {},
+      file: body?.file && typeof body.file === 'object' ? body.file : undefined,
+    });
+    return c.json(result.json, result.status as any);
+  } catch {
+    return c.json({ ok: false, error: 'Verification request failed.' }, 500);
+  }
 });
 
 // Cloudflare R2 Media Stream & Download Routes (strictly isolated to MEDIA bucket; never exposes RELEASES backups)
@@ -1547,6 +1592,18 @@ app.post('/api/auth/google', async (c) => {
     };
   }
 
+  // If user joined with an organization code via Google Sign-In, create a pending org join notification if not already queued
+  if (requestedOrgCode && c.env.DB) {
+    const existingReq = await c.env.DB.prepare(
+      "SELECT id FROM org_join_requests WHERE UPPER(org_id)=UPPER(?) AND user_id=? AND status='PENDING' LIMIT 1"
+    ).bind(requestedOrgCode, user.id).first().catch(() => null);
+    if (!existingReq) {
+      await c.env.DB.prepare(
+        `INSERT OR IGNORE INTO org_join_requests (id, org_id, user_id, username, full_name, phone, email, requested_role, status, created_at) VALUES (?,?,?,?,?,?,?,?,'PENDING',?)`
+      ).bind(crypto.randomUUID(), requestedOrgCode, user.id, user.username || '', user.full_name || '', user.phone || '', user.email || '', user.role || 'Community Member', now).run().catch(() => {});
+    }
+  }
+
   let profileToken = '';
   if (user.phone && String(user.phone).replace(/[^0-9]/g, '').length >= 7) {
     const synced = await syncProfile(c.env.DB!, {
@@ -1861,7 +1918,7 @@ app.get('/api/admin/launch-health', async (c) => {
     },
     providers: {
       fcm: Boolean((c.env.FCM_SERVICE_ACCOUNT || '').trim()),
-      smsgate: Boolean((c.env.SMSGATE_USERNAME || '').trim() && (c.env.SMSGATE_PASSWORD || '').trim()),
+      smsgate: resolveSmsGateConfig(c.env as any).configured,
       twilio: Boolean((c.env.TWILIO_SID || '').trim() && (c.env.TWILIO_AUTH_TOKEN || '').trim()),
       vapi: Boolean((c.env.VAPI_PRIVATE_KEY || '').trim()),
       africasTalking: Boolean((c.env.AT_API_KEY || '').trim()),
@@ -2051,13 +2108,18 @@ async function handlePcmWebhookInner(c: any) {
   const expected = (c.env.PCM_WEBHOOK_TOKEN || '').trim();
   // SMS Forwarder signs with HMAC. Some existing deployments stored the same
   // shared value as PCM_WEBHOOK_TOKEN, so accept either configured secret.
-  const hmacSecrets = [c.env.PCM_WEBHOOK_SECRET, c.env.PCM_WEBHOOK_TOKEN].map((v: string) => (v || '').trim()).filter(Boolean);
+  const hmacSecrets = [
+    c.env.SMS_GATEWAY_WEBHOOK_SIGNING_KEY,
+    c.env.PCM_WEBHOOK_SECRET,
+    c.env.PCM_WEBHOOK_TOKEN,
+  ].map((v: string) => (v || '').trim()).filter(Boolean);
   if (!expected && hmacSecrets.length === 0) return c.json({ error: 'PCM webhook not configured' }, 503 as any);
   const raw = await c.req.text();
   const givenTok = (c.req.param('token') || c.req.query('token') || c.req.header('x-pcm-token') || '').trim();
   const signatureHeader = (c.req.header('X-Signature') || c.req.header('X-Hmac-Sha256') || '').trim();
+  const timestampHeader = (c.req.header('X-Timestamp') || '').trim();
   const tokenOk = !!expected && !!givenTok && safeEq(givenTok, expected);
-  const sigOk = await verifyForwarderSignature(raw, signatureHeader, hmacSecrets);
+  const sigOk = await verifyForwarderSignature(raw, signatureHeader, hmacSecrets, timestampHeader);
   if (!tokenOk && !sigOk) {
     // Diagnostic metadata only. Never log secrets, signatures, or message contents.
     console.warn('[PCM] authentication rejected', {
@@ -2214,34 +2276,73 @@ app.get('/api/org/:orgId/join-requests', authMiddleware, async (c) => {
 
 app.post('/api/org/:orgId/join-requests', authMiddleware, async (c) => {
   if (c.env.DB) await ensureAuthSchema(c.env.DB);
-  const orgId = c.req.param('orgId').toUpperCase();
+  const orgId = c.req.param('orgId').trim().toUpperCase();
+  if (!orgId) return c.json({ error: 'Organization code is required' }, 400);
+
+  let orgRecord: any = null;
+  if (c.env.DB) {
+    orgRecord = await c.env.DB.prepare('SELECT id, name FROM organisations WHERE UPPER(id) = UPPER(?) LIMIT 1')
+      .bind(orgId).first().catch(() => null);
+    if (!orgRecord) {
+      return c.json({ error: `Organization code "${orgId}" was not found. Please check the code with your organization administrator.` }, 404);
+    }
+  }
+
   const body: any = await c.req.json().catch(() => ({}));
-  const reqId = crypto.randomUUID();
   const authedUserId = String(c.get('userId') || '').trim();
   const isSuper = String(c.get('orgId') || '').toUpperCase() === 'SL-ADMIN-0000';
-  const targetUserId = isSuper ? (body.userId || authedUserId || reqId) : (authedUserId || reqId);
+  const targetUserId = isSuper ? (String(body.userId || '').trim() || authedUserId || crypto.randomUUID()) : (authedUserId || crypto.randomUUID());
+  const requestedRole = String(body.requestedRole || 'Community Member').trim() || 'Community Member';
+  const now = Date.now();
+
+  if (c.env.DB) {
+    const existingPending: any = await c.env.DB.prepare(
+      "SELECT id FROM org_join_requests WHERE UPPER(org_id)=UPPER(?) AND user_id=? AND status='PENDING' LIMIT 1"
+    ).bind(orgId, targetUserId).first().catch(() => null);
+    if (existingPending?.id) {
+      await c.env.DB.prepare(
+        'UPDATE org_join_requests SET requested_role=?, full_name=COALESCE(NULLIF(?, ""), full_name), phone=COALESCE(NULLIF(?, ""), phone), email=COALESCE(NULLIF(?, ""), email), created_at=? WHERE id=?'
+      ).bind(requestedRole, body.fullName || '', body.phone || '', body.email || c.get('email') || '', now, existingPending.id).run().catch(() => {});
+      return c.json({ ok: true, id: existingPending.id, status: 'PENDING', orgName: orgRecord?.name || orgId, notified: true, duplicate: true });
+    }
+  }
+
+  const reqId = crypto.randomUUID();
   await c.env.DB?.prepare(
     `INSERT INTO org_join_requests (id, org_id, user_id, username, full_name, phone, email, requested_role, status, created_at) VALUES (?,?,?,?,?,?,?,?,'PENDING',?)`
-  ).bind(reqId, orgId, targetUserId, body.username || '', body.fullName || '', body.phone || '', body.email || c.get('email') || '', body.requestedRole || 'Community Member', Date.now()).run();
-  return c.json({ ok: true, id: reqId, status: 'PENDING' });
+  ).bind(reqId, orgId, targetUserId, body.username || '', body.fullName || '', body.phone || '', body.email || c.get('email') || '', requestedRole, now).run();
+
+  await c.env.DB?.prepare('INSERT INTO audit_logs (id, actor, action, target_id, details, created_at) VALUES (?,?,?,?,?,?)')
+    .bind(crypto.randomUUID(), targetUserId, 'ORG_JOIN_REQUEST', orgId, `${body.fullName || body.username || targetUserId} requested to join ${orgRecord?.name || orgId} as ${requestedRole}`, now)
+    .run().catch(() => {});
+
+  return c.json({ ok: true, id: reqId, status: 'PENDING', orgName: orgRecord?.name || orgId, notified: true });
 });
 
 app.post('/api/org/:orgId/join-requests/:requestId/approve', authMiddleware, async (c) => {
   const { orgId, requestId } = c.req.param();
   if (!isOrgAuthorized(c, orgId)) return c.json({ error: 'Forbidden' }, 403);
   if (c.env.DB) await ensureAuthSchema(c.env.DB);
-  const reqRow: any = await c.env.DB?.prepare('SELECT * FROM org_join_requests WHERE id=? AND UPPER(org_id)=UPPER(?)').bind(requestId, orgId).first().catch(() => null);
+  const reqRow: any = await c.env.DB?.prepare(
+    "SELECT * FROM org_join_requests WHERE (id=? OR user_id=?) AND UPPER(org_id)=UPPER(?) ORDER BY CASE WHEN status='PENDING' THEN 0 ELSE 1 END, created_at DESC LIMIT 1"
+  ).bind(requestId, requestId, orgId).first().catch(() => null);
   if (!reqRow) return c.json({ error: 'Join request not found' }, 404);
-  await c.env.DB?.prepare("UPDATE org_join_requests SET status='APPROVED' WHERE id=?").bind(requestId).run();
+  await c.env.DB?.prepare("UPDATE org_join_requests SET status='APPROVED' WHERE id=?").bind(reqRow.id).run();
   await c.env.DB?.prepare('UPDATE users SET org_id=?, role=? WHERE id=?').bind(orgId.toUpperCase(), reqRow.requested_role || 'Community Member', reqRow.user_id).run().catch(() => {});
-  return c.json({ ok: true, status: 'APPROVED' });
+  await c.env.DB?.prepare('INSERT INTO audit_logs (id, actor, action, target_id, details, created_at) VALUES (?,?,?,?,?,?)')
+    .bind(crypto.randomUUID(), orgId.toUpperCase(), 'ORG_JOIN_APPROVED', reqRow.user_id, `Approved ${reqRow.full_name || reqRow.username || reqRow.user_id} as ${reqRow.requested_role || 'Community Member'}`, Date.now())
+    .run().catch(() => {});
+  return c.json({ ok: true, status: 'APPROVED', userId: reqRow.user_id });
 });
 
 app.post('/api/org/:orgId/join-requests/:requestId/reject', authMiddleware, async (c) => {
   const { orgId, requestId } = c.req.param();
   if (!isOrgAuthorized(c, orgId)) return c.json({ error: 'Forbidden' }, 403);
   if (c.env.DB) await ensureAuthSchema(c.env.DB);
-  await c.env.DB?.prepare("UPDATE org_join_requests SET status='REJECTED' WHERE id=? AND UPPER(org_id)=UPPER(?)").bind(requestId, orgId).run();
+  await c.env.DB?.prepare("UPDATE org_join_requests SET status='REJECTED' WHERE (id=? OR user_id=?) AND UPPER(org_id)=UPPER(?)").bind(requestId, requestId, orgId).run();
+  await c.env.DB?.prepare('INSERT INTO audit_logs (id, actor, action, target_id, details, created_at) VALUES (?,?,?,?,?,?)')
+    .bind(crypto.randomUUID(), orgId.toUpperCase(), 'ORG_JOIN_REJECTED', requestId, `Rejected join request ${requestId}`, Date.now())
+    .run().catch(() => {});
   return c.json({ ok: true, status: 'REJECTED' });
 });
 

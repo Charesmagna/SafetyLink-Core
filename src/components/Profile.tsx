@@ -54,15 +54,18 @@ export const Profile: React.FC = () => {
     ? organizations.find(o => o.id.toUpperCase() === currentUser.orgCode?.toUpperCase())
     : null;
 
-  const handleRequestJoinOrg = (e: React.FormEvent) => {
+  const handleRequestJoinOrg = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUser || !joinOrgCode.trim()) {
       addToast('Please enter an Organization Code (e.g. SL-ORG-001).', 'error');
       return;
     }
-    const res = requestJoinOrganization(currentUser.id, joinOrgCode.trim().toUpperCase(), joinRole);
+    setBusyOrg(true);
+    const code = joinOrgCode.trim().toUpperCase();
+    const res = await requestJoinOrganization(currentUser.id, code, joinRole);
+    setBusyOrg(false);
     if (res.success) {
-      addToast(`Join request sent to ${joinOrgCode.trim().toUpperCase()}. Awaiting organization approval.`, 'success');
+      addToast(`Join request sent to ${res.orgName || code}. Organization notified — awaiting approval.`, 'success');
       setJoinOrgCode('');
     } else {
       addToast(res.error || 'Could not submit join request.', 'error');
