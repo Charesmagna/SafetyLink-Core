@@ -50,7 +50,9 @@ public class BluetoothStateReceiver extends BroadcastReceiver {
                                     android.app.PendingIntent.FLAG_IMMUTABLE : 0
                             );
                             androidx.core.app.NotificationCompat.Builder b = new androidx.core.app.NotificationCompat.Builder(context, channelId)
-                                .setSmallIcon(android.R.drawable.stat_notify_error)
+                                .setSmallIcon(R.drawable.ic_stat_safetylink)
+                                .setLargeIcon(android.graphics.BitmapFactory.decodeResource(context.getResources(), R.mipmap.ic_launcher))
+                                .setColor(0xFFF59E0B)
                                 .setContentTitle("⚠️ Emergency Button Disconnected!")
                                 .setContentText("Bluetooth is OFF. Turn Bluetooth ON to keep your SafetyLink SOS keyfob armed.")
                                 .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)

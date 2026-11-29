@@ -34,6 +34,8 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(ITagPlugin.class);
         super.onCreate(savedInstanceState);
         LoudAlarmChannel.create(this);
+        PushRegistrar.fetchAndRegister(this);
+        handleIncomingAlarmIntent(getIntent());
         // One-time SIM choice: remember the phone's default voice SIM so panic never asks SIM 1 or SIM 2
         try {
             if (android.os.Build.VERSION.SDK_INT >= 22) {
@@ -48,6 +50,30 @@ public class MainActivity extends BridgeActivity {
         startSentinelServices();
 
         setupOAuthPopupSupport();
+    }
+
+    @Override
+    protected void onNewIntent(android.content.Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        handleIncomingAlarmIntent(intent);
+    }
+
+    private void handleIncomingAlarmIntent(android.content.Intent intent) {
+        if (intent == null) return;
+        String type = intent.getStringExtra("type");
+        if ("EMERGENCY_RING".equalsIgnoreCase(type)) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true);
+                setTurnScreenOn(true);
+            } else {
+                getWindow().addFlags(
+                    android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
+                    android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                );
+            }
+            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        }
     }
 
     private void startSentinelServices() {
@@ -69,6 +95,7 @@ public class MainActivity extends BridgeActivity {
             WebView mainWebView = getBridge().getWebView();
             WebSettings mainSettings = mainWebView.getSettings();
             mainSettings.setTextZoom(100);
+            mainSettings.setMediaPlaybackRequiresUserGesture(false);
             mainSettings.setAllowFileAccessFromFileURLs(false);
             mainSettings.setAllowUniversalAccessFromFileURLs(false);
             mainSettings.setSupportMultipleWindows(true);
@@ -77,6 +104,17 @@ public class MainActivity extends BridgeActivity {
             mainWebView.setWebChromeClient(new BridgeWebChromeClient(getBridge()) {
                 private Dialog popupDialog;
                 private WebView popupWebView;
+
+                @Override
+                public void onPermissionRequest(final android.webkit.PermissionRequest request) {
+                    runOnUiThread(() -> {
+                        try {
+                            request.grant(request.getResources());
+                        } catch (Exception e) {
+                            super.onPermissionRequest(request);
+                        }
+                    });
+                }
 
                 @Override
                 public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
@@ -165,7 +203,8 @@ public class MainActivity extends BridgeActivity {
             Manifest.permission.SEND_SMS,
             Manifest.permission.CALL_PHONE,
             Manifest.permission.READ_PHONE_STATE,
-            Manifest.permission.ACCESS_FINE_LOCATION
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.RECORD_AUDIO
         };
         for (String perm : wanted) {
             if (ContextCompat.checkSelfPermission(this, perm) != PackageManager.PERMISSION_GRANTED) need.add(perm);

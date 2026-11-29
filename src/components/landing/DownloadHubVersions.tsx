@@ -1,38 +1,85 @@
-import React, { useEffect, useState } from 'react';
+import React from 'react';
+import { useReleaseChannels } from '../../hooks/useReleaseChannels';
 
-const WORKER = 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev';
-
-type Entry = { version: string; size?: number; date?: string };
-
-/** Download hub: Version 1 (stable) and Version 1.1 Beta only. */
+/**
+ * Download hub: SafetyLink Version 1 (Official Stable Release from main) prominently featured
+ * with explicit live GitHub version/build code and side-by-side comparison against the Testing track.
+ */
 export const DownloadHubVersions: React.FC = () => {
-  const [v1, setV1] = useState<Entry | null>(null);
-
-  useEffect(() => {
-    fetch(WORKER + '/api/app/versions').then(r => r.json()).then(j => setV1((j.versions || [])[0] || null)).catch(() => {});
-  }, []);
-
-  const card = (title: string, note: string, href: string, label: string, colour: string, extra: string) => (
-    <div className={`rounded-2xl border ${colour} bg-white p-5 shadow-sm`}>
-      <h3 className="font-bold text-slate-900">{title}</h3>
-      <p className="text-xs text-slate-600 mt-1">{note}</p>
-      <p className="text-xs text-emerald-700 font-mono mt-2">{extra}</p>
-      <a className="inline-block mt-4 rounded-lg bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-sm font-bold text-white transition-colors" href={href}>{label}</a>
-    </div>
-  );
+  const channels = useReleaseChannels();
+  const stableTag = channels.stable.version;
+  const testingTag = channels.testing.version;
 
   return (
-    <div className="grid gap-4 md:grid-cols-2 my-6">
-      {card('SafetyLink Version 1 (Stable)', 'Verified production build recommended for households, estates, and responders.', WORKER + '/download/safetylink.apk', 'Download Version 1 APK', 'border-emerald-200', v1 ? 'Version ' + v1.version : 'Production Channel')}
-      {card('SafetyLink Version 1.1 Beta', 'Testing release with upcoming features before promotion to Version 1.', WORKER + '/download/beta/safetylink.apk', 'Download Version 1.1 Beta', 'border-amber-200', 'Beta Channel')}
+    <div className="my-6 space-y-3">
+      {/* Main Release — SafetyLink APK */}
+      <div className="rounded-2xl border-2 border-emerald-500/80 bg-white dark:bg-[#0d1b34] p-6 shadow-md">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-lg font-extrabold text-slate-900 dark:text-white">
+              SafetyLink APK
+            </h3>
+            <span className="px-2 py-0.5 rounded-md bg-emerald-600/15 border border-emerald-500/40 text-[11px] font-mono font-bold text-emerald-700 dark:text-emerald-300">
+              {stableTag}
+            </span>
+          </div>
+          <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+            ANDROID APP
+          </span>
+        </div>
+
+        <p className="text-sm text-slate-600 dark:text-slate-300 mt-2.5 leading-relaxed">
+          Complete signed Android release containing ZeroLink offline USSD + FCM loud alarm, native SMS &amp; voice stay-on-screen dispatch, BLE iTag panic fobs, 1-Way/2-Way QR contacts, live Safety Feed &amp; crime hotspots, unified Light/Dark themes, and POPIA encrypted vault.
+        </p>
+        <div className="mt-5 flex flex-wrap items-center gap-3">
+          <a
+            className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-5 py-3 text-sm font-extrabold text-white shadow-sm transition-colors no-underline"
+            href={channels.stable.apkUrl}
+            download={`SafetyLink-${stableTag}.apk`}
+          >
+            Download SafetyLink APK ({stableTag})
+          </a>
+          <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+            {stableTag} · Android 8.0+ · Signed Build
+          </span>
+        </div>
+      </div>
+
+      {/* Subtle Beta Disclosure */}
+      <details className="rounded-xl border border-slate-200/70 dark:border-slate-800/80 bg-slate-50/50 dark:bg-slate-900/35 px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400">
+        <summary className="cursor-pointer select-none font-medium text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300">
+          SafetyLink Beta ({testingTag}) · For testing
+        </summary>
+        <div className="mt-2.5 pt-2.5 border-t border-slate-200/70 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+            Notice: This beta build is for testing upcoming changes. For everyday protection, install SafetyLink APK above.
+          </p>
+          <a
+            className="shrink-0 text-[11px] font-mono underline text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
+            href={channels.testing.apkUrl}
+            download={`SafetyLink-Beta-${testingTag}.apk`}
+          >
+            Download Beta ({testingTag})
+          </a>
+        </div>
+      </details>
     </div>
   );
 };
 
-/** Older versions line, shown under the download cards. */
-export const OlderVersionsLine: React.FC = () => (
-  <p className="text-sm text-slate-600 mt-4">
-    Production channel: <a className="underline text-emerald-700" href="https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk">SafetyLink Version 1 (APK)</a>
-  </p>
-);
-
+/** Release summary line, shown under download cards. */
+export const OlderVersionsLine: React.FC = () => {
+  const channels = useReleaseChannels();
+  return (
+    <p className="text-sm text-slate-600 dark:text-slate-400 mt-4">
+      Android download:{' '}
+      <a
+        className="underline text-emerald-700 dark:text-emerald-400 font-semibold"
+        href={channels.stable.apkUrl}
+        download={`SafetyLink-${channels.stable.version}.apk`}
+      >
+        SafetyLink APK ({channels.stable.version})
+      </a>
+    </p>
+  );
+};

@@ -3,6 +3,9 @@
 // Rain posts that SMS here. Contacts were saved earlier, while the user had data.
 // This file does not replace /api/panic.
 
+import { sendLoudAlarm } from './fcm';
+import { tokensForPhone, pruneDeviceToken, phoneLookupVariants } from './device-tokens';
+
 export interface ZeroEnv {
   DB?: D1Database;
   TWILIO_SID?: string;
@@ -21,10 +24,55 @@ export interface ZeroEnv {
   SMSGATE_BASE_URL?: string;
   SMSGATE_DEVICE_ID?: string;
   SMSGATE_SIM_NUMBER?: string;
+  SMS_GATEWAY_API_URL?: string;
+  SMS_GATEWAY_CLOUD_USERNAME?: string;
+  SMS_GATEWAY_CLOUD_PASSWORD?: string;
+  SMS_GATEWAY_CLOUD_DEVICE_ID?: string;
+  SMS_GATEWAY_DEFAULT_SIM?: string;
+  SMS_GATEWAY_WEBHOOK_SIGNING_KEY?: string;
   RAIN_GATEWAY_MSISDN?: string;
+  FCM_SERVICE_ACCOUNT?: string;
 }
 
-const DEDUPE_MS = 90_000; // same caller, 90 seconds
+/**
+ * Normalizes any SMSGate URL (including `https://api.sms-gate.app/mobile/v1` from
+ * the Android app's Cloud Server screen or a local `:8080` gateway URL) into the
+ * exact messages endpoint (`.../3rdparty/v1/messages` for cloud, `.../messages` for local).
+ */
+export function normalizeSmsGateMessagesUrl(rawUrl?: string): string {
+  const fallback = 'https://api.sms-gate.app';
+  const trimmed = String(rawUrl || '').trim() || fallback;
+  const withoutTrailing = trimmed.replace(/\/+$/, '');
+  const stripped = withoutTrailing.replace(/\/(mobile\/v1|3rdparty\/v1(\/messages)?|messages)$/i, '');
+  const isLocalGateway = /^https?:\/\/(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)|:\d{4}$/i.test(stripped);
+  return isLocalGateway ? `${stripped}/messages` : `${stripped}/3rdparty/v1/messages`;
+}
+
+export function resolveSmsGateConfig(env: Partial<ZeroEnv> & Record<string, any>): {
+  configured: boolean;
+  username: string;
+  password: string;
+  messagesUrl: string;
+  deviceId: string;
+  simNumber?: number;
+} {
+  const username = String(env.SMSGATE_USERNAME || env.SMS_GATEWAY_CLOUD_USERNAME || '').trim();
+  const password = String(env.SMSGATE_PASSWORD || env.SMS_GATEWAY_CLOUD_PASSWORD || '').trim();
+  const baseUrl = String(env.SMSGATE_BASE_URL || env.SMS_GATEWAY_API_URL || 'https://api.sms-gate.app').trim();
+  const deviceId = String(env.SMSGATE_DEVICE_ID || env.SMS_GATEWAY_CLOUD_DEVICE_ID || '').trim();
+  const rawSim = String(env.SMSGATE_SIM_NUMBER || env.SMS_GATEWAY_DEFAULT_SIM || '').trim();
+  const parsedSim = /^[12]$/.test(rawSim) ? Number(rawSim) : undefined;
+  return {
+    configured: Boolean(username && password),
+    username,
+    password,
+    messagesUrl: normalizeSmsGateMessagesUrl(baseUrl),
+    deviceId,
+    simNumber: parsedSim,
+  };
+}
+
+const DEDUPE_MS = 5 * 60_000; // 5-minute strict cooldown per caller (prevents repeat PCM SMS bursts)
 
 export function toE164(raw: string): string {
   let n = String(raw || '').replace(/[^0-9+]/g, '');
@@ -38,10 +86,23 @@ export function toE164(raw: string): string {
 
 export function extractMsisdn(rawText: string, sender: string): string {
   const text = String(rawText || '');
-  const match =
-    text.match(/(?:call(?:\s|-)?me(?:\s|-)?(?:back)?(?:\s|-)?(?:at|from|on)?)[:\s]*(\+?27[6-8]\d{8}|0[6-8]\d{8})/i) ||
-    text.match(/(\+?27[6-8]\d{8}|0[6-8]\d{8})/);
-  return toE164((match && match[1]) || sender || '');
+  // Match South African mobile numbers even with spaces, hyphens, or parentheses
+  // e.g. "Please call me: 072 123 4567", "+27 82-123-4567", "27831234567", "(084) 123 4567"
+  const saPhonePattern = '(?:\\+?27|0)[\\s\\-()]?[6-8]\\d[\\s\\-]?\\d{3}[\\s\\-]?\\d{4}';
+  const contextualRe = new RegExp(`(?:call(?:\\s|-)?me(?:\\s|-)?(?:back)?(?:\\s|-)?(?:at|from|on)?|pls\\s*call|callback)[:\\s]*(${saPhonePattern})`, 'i');
+  const bareRe = new RegExp(`(${saPhonePattern})`);
+  const match = text.match(contextualRe) || text.match(bareRe);
+  const candidate = (match && match[1]) || '';
+  if (candidate) {
+    const normalized = toE164(candidate);
+    if (normalized.length >= 11) return normalized;
+  }
+  // Fall back to sender only if it looks like a real mobile number (not carrier shortcodes like 140 / Vodacom)
+  const senderNormalized = toE164(sender || '');
+  if (/^\+27[6-8]\d{8}$/.test(senderNormalized) || /^\+\d{10,15}$/.test(senderNormalized)) {
+    return senderNormalized;
+  }
+  return '';
 }
 
 export async function ensureZeroAirtimeSchema(db: D1Database): Promise<void> {
@@ -72,6 +133,14 @@ export async function ensureZeroAirtimeSchema(db: D1Database): Promise<void> {
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     )`,
+    `CREATE TABLE IF NOT EXISTS sl_gateway_health (
+      gateway_id TEXT PRIMARY KEY,
+      last_seen INTEGER NOT NULL,
+      battery INTEGER,
+      sim_slot TEXT,
+      network TEXT,
+      last_alert_at INTEGER
+    )`,
   ];
   for (const sql of statements) await db.prepare(sql).run();
 
@@ -88,7 +157,7 @@ export async function syncProfile(env: ZeroEnv, body: any, presentedToken: strin
   if (!env.DB) return { status: 503, json: { error: 'Database not configured' } };
   const phone = toE164(body?.phone || '');
   if (!phone) return { status: 400, json: { error: 'phone is required' } };
-  const contacts = Array.isArray(body?.contacts) ? body.contacts.slice(0, 5) : [];
+  const contacts = Array.isArray(body?.contacts) ? body.contacts.slice(0, 15) : [];
   await ensureZeroAirtimeSchema(env.DB);
   const existing = await env.DB.prepare('SELECT token FROM sl_profiles WHERE phone=?').bind(phone).first<{ token: string }>();
   if (existing?.token && existing.token !== presentedToken) {
@@ -126,17 +195,50 @@ export async function syncProfile(env: ZeroEnv, body: any, presentedToken: strin
   return { status: 200, json: { ok: true, phone, token, contacts: savedContactCount } };
 }
 
-async function loadContacts(env: ZeroEnv, phone: string): Promise<{ name: string; contacts: string[]; lat?: number; lng?: number; note?: string }> {
-  const profile = await env.DB!.prepare('SELECT name, lat, lng, alert_note FROM sl_profiles WHERE phone=?').bind(phone).first<{ name: string; lat: number; lng: number; alert_note: string }>();
-  const rows = await env.DB!.prepare(
-    'SELECT contact_phone FROM sl_contacts WHERE owner_phone=? ORDER BY sort_order ASC LIMIT 5'
-  ).bind(phone).all<{ contact_phone: string }>();
+async function loadContacts(env: ZeroEnv, phone: string): Promise<{ name: string; contacts: string[]; lat?: number; lng?: number; note?: string; known: boolean }> {
+  const variants = phoneLookupVariants(phone);
+  const placeholders = variants.map(() => '?').join(', ');
+
+  let profile: { phone?: string; name: string; lat: number; lng: number; alert_note: string } | null = null;
+  if (variants.length > 0) {
+    profile = await env.DB!.prepare(
+      `SELECT phone, name, lat, lng, alert_note FROM sl_profiles WHERE phone IN (${placeholders}) ORDER BY updated_at DESC LIMIT 1`
+    ).bind(...variants).first<{ phone?: string; name: string; lat: number; lng: number; alert_note: string }>().catch(() => null);
+  }
+
+  // Fallback to main users table if user registered an account before sl_profiles synced
+  if (!profile && variants.length > 0) {
+    const userRow = await env.DB!.prepare(
+      `SELECT username, phone, lat, lng FROM users WHERE phone IN (${placeholders}) LIMIT 1`
+    ).bind(...variants).first<{ username?: string; phone?: string; lat?: number; lng?: number }>().catch(() => null);
+    if (userRow) {
+      profile = {
+        phone: userRow.phone,
+        name: userRow.username || phone,
+        lat: Number(userRow.lat || 0),
+        lng: Number(userRow.lng || 0),
+        alert_note: '',
+      };
+    }
+  }
+
+  const rows = variants.length > 0
+    ? await env.DB!.prepare(
+        `SELECT contact_phone FROM sl_contacts WHERE owner_phone IN (${placeholders}) ORDER BY sort_order ASC LIMIT 5`
+      ).bind(...variants).all<{ contact_phone: string }>().catch(() => ({ results: [] }))
+    : { results: [] };
+
+  const uniqueContacts = Array.from(
+    new Set((rows.results || []).map((r) => toE164(r.contact_phone)).filter(Boolean))
+  );
+
   return {
     name: profile?.name || phone,
-    contacts: (rows.results || []).map(r => r.contact_phone).filter(Boolean),
+    contacts: uniqueContacts,
     lat: profile?.lat || undefined,
     lng: profile?.lng || undefined,
     note: profile?.alert_note || undefined,
+    known: Boolean(profile || uniqueContacts.length > 0),
   };
 }
 
@@ -151,9 +253,8 @@ async function sendViaSmsGateOnce(env: ZeroEnv, to: string, smsBody: string): Pr
   detail?: string;
   retryable: boolean;
 }> {
-  const sgU = (env.SMSGATE_USERNAME || '').trim();
-  const sgP = (env.SMSGATE_PASSWORD || '').trim();
-  if (!sgU || !sgP) {
+  const cfg = resolveSmsGateConfig(env);
+  if (!cfg.configured) {
     return {
       to,
       channel: 'SMS',
@@ -164,18 +265,15 @@ async function sendViaSmsGateOnce(env: ZeroEnv, to: string, smsBody: string): Pr
       retryable: false,
     };
   }
-  const base = (env.SMSGATE_BASE_URL || 'https://api.sms-gate.app').replace(/\/+$/, '');
-  const simNumber = Math.max(1, Math.min(2, Number(env.SMSGATE_SIM_NUMBER || 1) || 1));
-  const deviceId = (env.SMSGATE_DEVICE_ID || '').trim();
   try {
-    const r = await fetch(`${base}/3rdparty/v1/messages`, {
+    const r = await fetch(cfg.messagesUrl, {
       method: 'POST',
-      headers: { Authorization: 'Basic ' + btoa(`${sgU}:${sgP}`), 'Content-Type': 'application/json' },
+      headers: { Authorization: 'Basic ' + btoa(`${cfg.username}:${cfg.password}`), 'Content-Type': 'application/json' },
       body: JSON.stringify({
         textMessage: { text: smsBody },
         phoneNumbers: [to],
-        ...(deviceId ? { deviceId } : {}),
-        simNumber,
+        ...(cfg.deviceId ? { deviceId: cfg.deviceId } : {}),
+        ...(cfg.simNumber ? { simNumber: cfg.simNumber } : {}),
         ttl: 1800,
         priority: 100,
       }),
@@ -231,12 +329,15 @@ async function sendViaSmsGateWithRetry(env: ZeroEnv, to: string, smsBody: string
 async function enqueueFailedRetries(env: ZeroEnv, eventId: string, ownerPhone: string, results: any[]): Promise<void> {
   if (!env.DB) return;
   const now = Date.now();
-  const nextRetryAt = now + 60_000;
+  const nextRetryAt = now + 5 * 60_000; // Wait 5 minutes before a single automatic retry
   for (const r of results) {
     if (r?.ok === true || !r?.to || !r?.smsBody) continue;
+    // Never enqueue FCM or client-rejected 4xx errors for SMSGate retry
+    if (r.channel !== 'SMS') continue;
+    if (typeof r.status === 'number' && r.status >= 400 && r.status < 500 && r.status !== 429) continue;
     await env.DB.prepare(
       `INSERT INTO sl_pcm_retries (id, event_id, owner_phone, recipient_phone, sms_body, attempts, max_attempts, status, last_error, next_retry_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 1, 5, 'PENDING', ?, ?, ?, ?)`
+       VALUES (?, ?, ?, ?, ?, 1, 2, 'PENDING', ?, ?, ?, ?)`
     ).bind(
       crypto.randomUUID(),
       eventId,
@@ -276,8 +377,73 @@ async function notifyContacts(env: ZeroEnv, opts: {
 
   const results: any[] = [];
   await Promise.allSettled(targets.map(async (to) => {
-    const res = await sendViaSmsGateWithRetry(env, to, smsBody, 2);
-    results.push(res);
+    // Run FCM Loud Alarm (high-priority data-only wake ring) AND SMSGate in parallel
+    // so emergency contacts with the SafetyLink app start ringing immediately regardless of SMSGate latency!
+    const fcmTask = (async () => {
+      if (!env.FCM_SERVICE_ACCOUNT || !env.DB) return;
+      try {
+        const tokens = await tokensForPhone(env.DB, to);
+        if (tokens.length === 0) {
+          results.push({
+            to,
+            channel: 'FCM_LOUD_ALARM',
+            provider: 'firebase',
+            ok: false,
+            state: 'NO_DEVICE_TOKEN',
+            detail: 'Contact has no registered SafetyLink app FCM token yet',
+          });
+          return;
+        }
+        await Promise.allSettled(tokens.map(async (devToken) => {
+          const fcmRes = await sendLoudAlarm(
+            env.FCM_SERVICE_ACCOUNT!,
+            devToken,
+            '🚨 EMERGENCY: SafetyLink Alert',
+            `${opts.ownerName} (${opts.ownerPhone}) triggered a zero-airtime SOS! ${locTxt}`,
+            {
+              callerName: opts.ownerName,
+              callerNumber: opts.ownerPhone,
+              location: place,
+              triggerSource: 'RAIN_PCM_ZERO_AIRTIME',
+              ...(opts.eventId ? { incidentId: opts.eventId, eventId: opts.eventId } : {}),
+              ...(opts.note ? { alertNote: opts.note } : {}),
+              ...(opts.lat ? { lat: String(opts.lat) } : {}),
+              ...(opts.lng ? { lng: String(opts.lng) } : {}),
+            },
+          ).catch((e: any) => ({ ok: false, status: 500, error: String(e?.message || e), unregistered: false }));
+
+          if (!fcmRes.ok && fcmRes.unregistered) {
+            await pruneDeviceToken(env.DB, devToken);
+          }
+
+          results.push({
+            to,
+            channel: 'FCM_LOUD_ALARM',
+            provider: 'firebase',
+            ok: fcmRes.ok,
+            status: fcmRes.status,
+            state: fcmRes.ok ? 'DELIVERED_TO_FCM' : (fcmRes.unregistered ? 'STALE_TOKEN_PRUNED' : 'FAILED'),
+            detail: fcmRes.ok ? 'High-priority loud alarm sent to SafetyLink app' : fcmRes.error,
+          });
+        }));
+      } catch (e: any) {
+        results.push({
+          to,
+          channel: 'FCM_LOUD_ALARM',
+          provider: 'firebase',
+          ok: false,
+          state: 'ERROR',
+          detail: String(e?.message || e).slice(0, 200),
+        });
+      }
+    })();
+
+    const smsTask = (async () => {
+      const res = await sendViaSmsGateWithRetry(env, to, smsBody, 2);
+      results.push(res);
+    })();
+
+    await Promise.allSettled([fcmTask, smsTask]);
   }));
 
   if (opts.eventId) {
@@ -286,22 +452,71 @@ async function notifyContacts(env: ZeroEnv, opts: {
   return results;
 }
 
+function isLoopOrCarrierNoise(rawText: string, sender: string, extractedPhone: string, env: ZeroEnv): string | null {
+  const txt = String(rawText || '').toLowerCase();
+  const gw = gatewayNumber(env);
+  const centre = toE164(env.RESPONSE_CENTRE_NUMBER || '');
+  if (gw && extractedPhone === gw) return 'SELF_GATEWAY_NUMBER';
+  if (centre && extractedPhone === centre) return 'RESPONSE_CENTRE_ECHO';
+  if (
+    txt.includes('safetylink alert') ||
+    txt.includes('safetylink panic') ||
+    txt.includes('safetylink location') ||
+    txt.includes('safetylink watchdog') ||
+    txt.includes('unknown caller:')
+  ) {
+    return 'SAFETYLINK_OUTBOUND_ECHO';
+  }
+  if (
+    txt.includes('delivery report') ||
+    txt.includes('remaining sms') ||
+    txt.includes('out of bundle') ||
+    txt.includes('insufficient airtime') ||
+    txt.includes('insufficient balance') ||
+    txt.includes('otp') ||
+    txt.includes('verification code') ||
+    txt.includes('bundle balance')
+  ) {
+    return 'CARRIER_SYSTEM_NOTICE';
+  }
+  // If rawText is long and does not look like a Please Call Me / emergency SMS, ignore to prevent SMS loops
+  const looksLikePcm = /call\s*me|please\s*call|pls\s*call|call\s*back|callback|pcm|sos|panic|help|emergency/i.test(txt) || txt.length <= 40;
+  if (txt.length > 0 && !looksLikePcm) {
+    return 'NON_PCM_SMS_IGNORED';
+  }
+  return null;
+}
+
 export async function inboundPcm(env: ZeroEnv, rawText: string, sender: string): Promise<{ status: number; json: any }> {
   const phone = extractMsisdn(rawText, sender);
-  if (!phone) return { status: 400, json: { error: 'No caller number in the SMS' } };
+  if (!phone) return { status: 200, json: { ok: true, status: 'IGNORED_NO_CALLER_NUMBER' } };
+  const noiseReason = isLoopOrCarrierNoise(rawText, sender, phone, env);
+  if (noiseReason) {
+    console.warn('[PCM Loop Guard] Ignored inbound SMS:', { noiseReason, phone });
+    return { status: 200, json: { ok: true, status: 'IGNORED_LOOP_GUARD', reason: noiseReason, msisdn: phone } };
+  }
   if (!env.DB) return { status: 503, json: { error: 'Database not configured' } };
   await ensureZeroAirtimeSchema(env.DB);
   const saved = await loadContacts(env, phone);
-  if (!saved.contacts.length && saved.name === phone) {
-    const known = await env.DB.prepare('SELECT phone FROM sl_profiles WHERE phone=?').bind(phone).first();
-    if (!known) {
-      // Unknown caller: never alert strangers. Send the command centre a single SMS via Rain SMSGate.
+  if (!saved.known) {
+      // Unknown caller: apply 5-minute dedupe here too so unregistered numbers can never spam SMSGate!
+      const since = Date.now() - DEDUPE_MS;
+      const recentUnknown = await env.DB.prepare(
+        "SELECT id FROM sl_pcm_events WHERE owner_phone=? AND created_at>? LIMIT 1"
+      ).bind(phone, since).first<{ id: string }>();
+      if (recentUnknown) {
+        return { status: 200, json: { ok: true, status: 'DEDUPED_UNKNOWN', msisdn: phone, eventId: recentUnknown.id } };
+      }
+      const evId = crypto.randomUUID();
+      const now = Date.now();
+      await env.DB.prepare(
+        "INSERT INTO sl_pcm_events (id, owner_phone, created_at, located, dispatch_status, attempts, last_attempt_at) VALUES (?, ?, ?, 0, 'ACCEPTED', 1, ?)"
+      ).bind(evId, phone, now, now).run().catch(() => {});
       const centre = toE164(env.RESPONSE_CENTRE_NUMBER || '');
       if (centre) {
         await notifyContacts(env, { ownerPhone: phone, ownerName: 'Unregistered caller', contacts: [centre], voice: false, smsPrefix: 'UNKNOWN CALLER' });
       }
-      return { status: 200, json: { ok: true, status: 'UNKNOWN_FORWARDED_TO_COMMAND', msisdn: phone } };
-    }
+      return { status: 200, json: { ok: true, status: 'UNKNOWN_FORWARDED_TO_COMMAND', msisdn: phone, eventId: evId } };
   }
 
   // Suppress accepted/in-flight events, but never let a failed dispatch block a retry.
@@ -355,6 +570,7 @@ export async function inboundPcm(env: ZeroEnv, rawText: string, sender: string):
   // successful backup is counted as success for that channel.
   const channelOutcomes = new Map<string, boolean>();
   for (const result of results) {
+    if (result?.state === 'NO_DEVICE_TOKEN') continue;
     const key = `${String(result.to || '')}:${String(result.channel || 'UNKNOWN')}`;
     channelOutcomes.set(key, (channelOutcomes.get(key) || false) || result.ok === true);
   }
@@ -468,5 +684,97 @@ export async function locatePcm(env: ZeroEnv, body: any): Promise<{ status: numb
 }
 
 export function gatewayNumber(env: ZeroEnv): string {
-  return toE164(env.RAIN_GATEWAY_MSISDN || '');
+  return toE164(env.RAIN_GATEWAY_MSISDN || '0816738186');
+}
+
+const GATEWAY_STALE_MS = 15 * 60_000;
+const GATEWAY_ALERT_COOLDOWN_MS = 60 * 60_000;
+
+export async function recordGatewayHeartbeat(
+  env: ZeroEnv,
+  body: { gatewayId?: string; battery?: number; simSlot?: string; network?: string }
+): Promise<{ status: number; json: any }> {
+  if (!env.DB) return { status: 503, json: { error: 'Database not configured' } };
+  await ensureZeroAirtimeSchema(env.DB);
+  const gatewayId = String(body?.gatewayId || 'rain-sim-1').trim().slice(0, 64) || 'rain-sim-1';
+  const now = Date.now();
+  const battery = Number.isFinite(Number(body?.battery)) ? Math.max(0, Math.min(100, Math.round(Number(body.battery)))) : null;
+  const simSlot = body?.simSlot ? String(body.simSlot).slice(0, 24) : null;
+  const network = body?.network ? String(body.network).slice(0, 48) : null;
+  await env.DB.prepare(
+    `INSERT INTO sl_gateway_health (gateway_id, last_seen, battery, sim_slot, network, last_alert_at)
+     VALUES (?, ?, ?, ?, ?, NULL)
+     ON CONFLICT(gateway_id) DO UPDATE SET last_seen=excluded.last_seen, battery=COALESCE(excluded.battery, sl_gateway_health.battery), sim_slot=COALESCE(excluded.sim_slot, sl_gateway_health.sim_slot), network=COALESCE(excluded.network, sl_gateway_health.network)`
+  ).bind(gatewayId, now, battery, simSlot, network).run();
+  return { status: 200, json: { ok: true, gatewayId, lastSeen: now, battery, simSlot, network } };
+}
+
+export async function getGatewayHealth(env: ZeroEnv): Promise<{ status: number; json: any }> {
+  if (!env.DB) return { status: 503, json: { error: 'Database not configured' } };
+  await ensureZeroAirtimeSchema(env.DB);
+  const now = Date.now();
+  const { results: gateways } = await env.DB.prepare(
+    'SELECT gateway_id, last_seen, battery, sim_slot, network, last_alert_at FROM sl_gateway_health ORDER BY last_seen DESC LIMIT 10'
+  ).all<{ gateway_id: string; last_seen: number; battery: number | null; sim_slot: string | null; network: string | null; last_alert_at: number | null }>();
+  const pendingRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS cnt FROM sl_pcm_retries WHERE status = 'PENDING'"
+  ).first<{ cnt: number }>();
+
+  const list = (gateways || []).map((g) => {
+    const ageMs = Math.max(0, now - Number(g.last_seen || 0));
+    return {
+      gatewayId: g.gateway_id,
+      lastSeen: g.last_seen,
+      ageSeconds: Math.round(ageMs / 1000),
+      online: ageMs <= GATEWAY_STALE_MS,
+      battery: g.battery,
+      simSlot: g.sim_slot,
+      network: g.network,
+    };
+  });
+
+  return {
+    status: 200,
+    json: {
+      ok: true,
+      anyOnline: list.some((g) => g.online),
+      staleThresholdMinutes: Math.round(GATEWAY_STALE_MS / 60_000),
+      pendingRetries: Number(pendingRow?.cnt || 0),
+      gateways: list,
+    },
+  };
+}
+
+export async function checkGatewayStaleAlert(env: ZeroEnv): Promise<{ checked: number; stale: number; alerted: number }> {
+  if (!env.DB) return { checked: 0, stale: 0, alerted: 0 };
+  await ensureZeroAirtimeSchema(env.DB);
+  const now = Date.now();
+  const { results: gateways } = await env.DB.prepare(
+    'SELECT gateway_id, last_seen, last_alert_at FROM sl_gateway_health'
+  ).all<{ gateway_id: string; last_seen: number; last_alert_at: number | null }>();
+
+  let stale = 0;
+  let alerted = 0;
+  const centre = toE164(env.RESPONSE_CENTRE_NUMBER || '');
+
+  for (const g of gateways || []) {
+    const ageMs = now - Number(g.last_seen || 0);
+    if (ageMs <= GATEWAY_STALE_MS) continue;
+    stale++;
+    const lastAlert = Number(g.last_alert_at || 0);
+    if (lastAlert && now - lastAlert < GATEWAY_ALERT_COOLDOWN_MS) continue;
+    console.warn('[PCM Gateway Watchdog] Stale Rain relay detected', {
+      gatewayId: g.gateway_id,
+      silentMinutes: Math.round(ageMs / 60_000),
+    });
+    if (centre && env.SMSGATE_USERNAME && env.SMSGATE_PASSWORD) {
+      const msg = `SAFETYLINK WATCHDOG: Rain relay ${g.gateway_id} has not sent a heartbeat for ${Math.round(ageMs / 60_000)} minutes. Check power, SIM, and SMS Forwarder app.`;
+      await sendViaSmsGateOnce(env, centre, msg).catch(() => {});
+    }
+    await env.DB.prepare('UPDATE sl_gateway_health SET last_alert_at=? WHERE gateway_id=?')
+      .bind(now, g.gateway_id).run().catch(() => {});
+    alerted++;
+  }
+
+  return { checked: (gateways || []).length, stale, alerted };
 }

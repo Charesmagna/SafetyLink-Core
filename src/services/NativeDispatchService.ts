@@ -18,8 +18,13 @@ export interface EmergencyDispatchPlugin {
     lng?: number;
     contacts?: any[];
     ussdEnabled?: boolean;
+    pcmGateway?: string;
+    offlineUssdMode?: 'RAIN_PCM' | 'DIRECT_CONTACT_PCM' | 'REVERSE_CHARGE_CALL';
+    reverseChargePrefix?: string;
+    pcmCooldownMinutes?: number;
     userPin?: string;
     duressPin?: string;
+    sosCountdownSeconds?: number;
   }): Promise<{ success: boolean }>;
 }
 
@@ -62,11 +67,17 @@ export interface SafetyLinkEmergencyPlugin {
     organizationId?: string;
     userId?: string;
     directDispatch?: boolean;
+    countdownSeconds?: number;
   }): Promise<{ status: string; countdownSeconds: number }>;
   cancel(): Promise<{ status: string }>;
+  triggerDuressDispatch(): Promise<{ status: string }>;
+  saveSecurityPins(options: { safePin: string; duressPin: string }): Promise<{ saved: boolean }>;
   getState(): Promise<{ isCountdownActive: boolean; secondsRemaining: number; lastStatus: string }>;
   getLastResult(): Promise<NativeDispatchResultSnapshot>;
-  savePushIdentity(options: { phone: string; profileToken: string }): Promise<{ saved: boolean }>;
+  savePushIdentity(options: { phone: string; profileToken?: string }): Promise<{ saved: boolean }>;
+  getFcmStatus(): Promise<{ hasToken: boolean; tokenPrefix?: string; registeredPhone?: string; registeredAt?: number; lastHttpStatus?: number }>;
+  stopEmergencyAlarm(): Promise<{ stopped: boolean }>;
+  consumePendingFcmRing(): Promise<{ hasPending: boolean; payloadJson?: string }>;
   setButtonConfig(options: any): Promise<{ success: boolean }>;
   startBleService(): Promise<{ started: boolean }>;
   getDeviceBattery(): Promise<{ level: number; isCharging: boolean; chargingTime?: number; dischargingTime?: number }>;
@@ -74,6 +85,10 @@ export interface SafetyLinkEmergencyPlugin {
   checkOverlayPermission(): Promise<{ granted: boolean }>;
   requestOverlayPermission(): Promise<void>;
   toggleFloatingWidget(options: { enable: boolean }): Promise<{ enabled: boolean; needsPermission?: boolean }>;
+  speakText(options: { text: string }): Promise<{ spoken: boolean; error?: string }>;
+  stopSpeaking(): Promise<{ stopped: boolean }>;
+  listenSpeech(options?: { lang?: string }): Promise<{ text: string; matched?: boolean; timeout?: boolean; errorCode?: number; error?: string }>;
+  stopListening(): Promise<{ stopped: boolean }>;
   addListener(eventName: 'onPanicStatusChange', listenerFunc: (data: NativePanicStatusEvent) => void): Promise<any>;
 }
 
@@ -114,10 +129,12 @@ export class NativeDispatchService {
     organizationId?: string;
     userId?: string;
     directDispatch?: boolean;
+    countdownSeconds?: number;
   }): Promise<{ status: string; countdownSeconds: number }> {
     if (!this.isNative) {
+      const cd = typeof payload.countdownSeconds === 'number' ? payload.countdownSeconds : 10;
       console.log('[NativeDispatch:web-sim] Triggering simulated emergency countdown:', payload);
-      return { status: 'COUNTDOWN', countdownSeconds: 10 };
+      return { status: cd === 0 || payload.directDispatch ? 'DISPATCHING' : 'COUNTDOWN', countdownSeconds: payload.directDispatch ? 0 : cd };
     }
     try {
       return await SafetyLinkEmergency.trigger(payload);
@@ -137,6 +154,30 @@ export class NativeDispatchService {
     } catch (e) {
       console.error('[NativeDispatch] SafetyLinkEmergency.cancel failed:', e);
       throw e;
+    }
+  }
+
+  static async triggerNativeDuressDispatch(): Promise<{ status: string }> {
+    if (!this.isNative) {
+      return { status: 'DURESS_DISPATCHING' };
+    }
+    try {
+      return await SafetyLinkEmergency.triggerDuressDispatch();
+    } catch (e) {
+      console.error('[NativeDispatch] SafetyLinkEmergency.triggerDuressDispatch failed:', e);
+      return { status: 'FAILED' };
+    }
+  }
+
+  static async syncSecurityPinsToNative(safePin: string, duressPin: string): Promise<void> {
+    if (!this.isNative) return;
+    try {
+      await SafetyLinkEmergency.saveSecurityPins({
+        safePin: (safePin || '').trim(),
+        duressPin: (duressPin || '').trim(),
+      });
+    } catch (e) {
+      console.warn('[NativeDispatch] saveSecurityPins note:', e);
     }
   }
 
@@ -513,8 +554,13 @@ export class NativeDispatchService {
     lng?: number;
     contacts?: any[];
     ussdEnabled?: boolean;
+    pcmGateway?: string;
+    offlineUssdMode?: 'RAIN_PCM' | 'DIRECT_CONTACT_PCM' | 'REVERSE_CHARGE_CALL';
+    reverseChargePrefix?: string;
+    pcmCooldownMinutes?: number;
     userPin?: string;
     duressPin?: string;
+    sosCountdownSeconds?: number;
   }): Promise<boolean> {
     if (!this.isNative) {
       return true;

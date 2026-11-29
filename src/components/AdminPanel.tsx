@@ -1,7 +1,7 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useMemo } from 'react';
 import { useAppStore, ADMIN_ORG_CODE } from '../utils/store';
 import { UserProfile, Organization } from '../types';
-import { sendTestEvent } from '../services/ThingsBoardService';
+import { getThingsBoardStatus, sendTestEventDetailed, getInstallationDeviceId, ThingsBoardStatus } from '../services/ThingsBoardService';
 import { LogoSetPart } from './LogoSetPart';
 import { motion, AnimatePresence } from 'motion/react';
 import { ASSETS } from '../utils/cloudinary';
@@ -11,7 +11,12 @@ import { EditorialStudio } from './editorial/EditorialStudio';
 import { useEditorialStore } from '../utils/editorialStore';
 import { ClientDatabaseModule } from './ClientDatabaseModule';
 import { MediaHub } from './MediaHub';
+import { LaunchReadinessPanel } from './LaunchReadinessPanel';
 import { getR2StreamUrl } from '../utils/r2Assets';
+import { SceneErrorBoundary } from './three/SceneErrorBoundary';
+import { useReleaseChannels } from '../hooks/useReleaseChannels';
+
+const CommandGlobe3DScene = lazy(() => import('./three/CommandGlobe3DScene'));
 
 const slide1 = getR2StreamUrl('Random platform background.png');
 const slide2 = getR2StreamUrl('Emergency_Response_Platform_Architecture_Overview.png');
@@ -21,7 +26,7 @@ const slide5 = getR2StreamUrl('IMG_20260914_223311.png');
 const newBg1 = getR2StreamUrl('Emergency_Mesh_Platform_Overview.png');
 const newLogo1 = getR2StreamUrl('IMG_20260914_223547.png');
 
-type AdminTab = 'OVERVIEW' | 'USERS' | 'CLIENTS' | 'R2_MEDIA' | 'ORGANIZATIONS' | 'PANICS' | 'SETTINGS' | 'ADVANCED_ROLES' | 'EVIDENCE' | 'FLEET' | 'EDITORIAL';
+type AdminTab = 'OVERVIEW' | 'GLOBE_3D' | 'LAUNCH' | 'USERS' | 'CLIENTS' | 'R2_MEDIA' | 'ORGANIZATIONS' | 'PANICS' | 'SETTINGS' | 'ADVANCED_ROLES' | 'EVIDENCE' | 'FLEET' | 'EDITORIAL';
 
 export const AdminPanel: React.FC = () => {
   const [showEditorialStudio, setShowEditorialStudio] = useState(false);
@@ -36,8 +41,6 @@ export const AdminPanel: React.FC = () => {
     deleteOrganization,
     resolvePanic,
     addAuditLog,
-    thingsBoardToken,
-    setThingsBoardToken,
     customBackendUrl,
     setCustomBackendUrl,
     approveOrganization,
@@ -47,14 +50,34 @@ export const AdminPanel: React.FC = () => {
     adminUpdateSubscription,
     exportToGoogleDrive,
     refreshClientDatabase,
+    restoreCustomerDatabase,
     addToast,
     adminSummaryStats,
     adminAuditLogs,
     minSupportedVersion,
     adminUpdateUserStatus,
-    updateMinSupportedVersion
+    updateMinSupportedVersion,
+    localAdminToken,
   } = useAppStore();
   const [minVerInput, setMinVerInput] = useState(minSupportedVersion || '1.0.0');
+  const [isRestoringDb, setIsRestoringDb] = useState(false);
+  const [restoreSummary, setRestoreSummary] = useState<{ totalCount: number; addedCount: number; restoredAt: string } | null>(null);
+
+  const handleRestoreCustomerDatabase = async () => {
+    setIsRestoringDb(true);
+    try {
+      const res = await restoreCustomerDatabase();
+      setRestoreSummary({
+        totalCount: res.totalCount,
+        addedCount: res.addedCount,
+        restoredAt: new Date().toLocaleTimeString(),
+      });
+    } catch (e: any) {
+      addToast(`Restore failed: ${e?.message || 'Unable to reach server'}`, 'error');
+    } finally {
+      setIsRestoringDb(false);
+    }
+  };
 
   useEffect(() => {
     if (minSupportedVersion) setMinVerInput(minSupportedVersion);
@@ -88,39 +111,318 @@ export const AdminPanel: React.FC = () => {
     return () => clearInterval(timer);
   }, [adminSlides.length]);
 
-  const [tbTokenInput, setTbTokenInput] = useState(thingsBoardToken);
+  const [tbStatus, setTbStatus] = useState<ThingsBoardStatus | null>(null);
   const [tbTestStatus, setTbTestStatus] = useState<'idle' | 'sending' | 'ok' | 'fail'>('idle');
+  const [tbTestMessage, setTbTestMessage] = useState<string>('');
+  const tbInstallDeviceId = useMemo(() => `SL-${getInstallationDeviceId()}`, []);
+
+  useEffect(() => {
+    getThingsBoardStatus().then(setTbStatus).catch(() => {});
+  }, []);
+
+  const handleRunThingsBoardTest = async () => {
+    setTbTestStatus('sending');
+    setTbTestMessage('');
+    const res = await sendTestEventDetailed('SUPER_ADMIN_PANEL');
+    if (res.ok) {
+      setTbTestStatus('ok');
+      setTbTestMessage(`Delivered to ThingsBoard Cloud HTTP Integration as ${res.deviceName || tbInstallDeviceId} (HTTP ${res.upstreamStatus || 200}).`);
+      addAuditLog('SYSTEM', 'INFO', 'ThingsBoard Cloud HTTP test event delivered', `Device: ${res.deviceName || tbInstallDeviceId}`);
+    } else {
+      setTbTestStatus('fail');
+      setTbTestMessage(res.error || 'ThingsBoard Cloud delivery failed.');
+      addAuditLog('SYSTEM', 'WARN', 'ThingsBoard Cloud HTTP test event failed', res.error || res.status);
+    }
+    getThingsBoardStatus().then(setTbStatus).catch(() => {});
+  };
   
-  // OTA Release state
-  const [githubToken, setGithubToken] = useState('');
+  // Server-Side Super Admin Session (in-memory only) + GitHub Publisher state
+  const [adminBearerToken, setAdminBearerToken] = useState<string>(() =>
+    localAdminToken || ''
+  );
+  const [authStatus, setAuthStatus] = useState<{ configured: boolean; needsBootstrap: boolean; githubSecretConfigured: boolean } | null>(null);
+  const [adminPassInput, setAdminPassInput] = useState('');
+  const [adminAuthError, setAdminAuthError] = useState<string | null>(null);
+  const [isAuthenticatingAdmin, setIsAuthenticatingAdmin] = useState(false);
+
+  const releaseChannels = useReleaseChannels();
+  const [publishBranch, setPublishBranch] = useState<'beta' | 'main'>('beta');
+  const [ghStatus, setGhStatus] = useState<{
+    tokenConfigured: boolean;
+    repo?: string;
+    branch?: 'beta' | 'main' | string;
+    branchExists?: boolean;
+    behindMain?: boolean;
+    mainHeadSha?: string;
+    remoteHeadSha?: string;
+    remoteHeadMessage?: string;
+    changedFiles: Array<{ path: string; status: 'modified' | 'added'; size: number }>;
+    unchangedCount?: number;
+    message?: string;
+  } | null>(null);
+  const [selectedPublishPaths, setSelectedPublishPaths] = useState<string[]>([]);
+  const [publishMessage, setPublishMessage] = useState('feat: SafetyCheck reverse face search, forced PIN SOS countdown, Kleva AI & beta release selector');
+  const [isScanningGitHub, setIsScanningGitHub] = useState(false);
+  const [isPublishingGitHub, setIsPublishingGitHub] = useState(false);
+  const [publishResult, setPublishResult] = useState<{ ok: boolean; message: string; commitUrl?: string; commitSha?: string; branch?: string } | null>(null);
   const [releaseStatus, setReleaseStatus] = useState<'idle' | 'triggering' | 'ok' | 'fail'>('idle');
 
+  const checkAdminAuthStatus = async () => {
+    try {
+      const res = await fetch('/api/admin/auth-status');
+      if (res.ok) {
+        const data = await res.json();
+        setAuthStatus({
+          configured: Boolean(data.configured),
+          needsBootstrap: Boolean(data.needsBootstrap),
+          githubSecretConfigured: Boolean(data.githubSecretConfigured),
+        });
+      }
+    } catch {
+      // ignore offline preview errors
+    }
+  };
+
+  useEffect(() => {
+    void checkAdminAuthStatus();
+  }, []);
+
+  const scanWorkspaceForGitHub = async (bearerOverride?: string, branchOverride?: 'beta' | 'main') => {
+    const activeToken = bearerOverride ?? adminBearerToken;
+    const targetBranch = branchOverride ?? publishBranch;
+    if (!activeToken) return;
+    setIsScanningGitHub(true);
+    setPublishResult(null);
+    try {
+      const res = await fetch(`/api/admin/github/status?branch=${encodeURIComponent(targetBranch)}`, {
+        headers: { Authorization: `Bearer ${activeToken}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401 || res.status === 403) {
+        setAdminBearerToken('');
+        setAdminAuthError('Super Admin session expired. Please unlock again.');
+        return;
+      }
+      if (!res.ok) {
+        setPublishResult({ ok: false, message: data?.error || `Scan failed (HTTP ${res.status})` });
+        return;
+      }
+      const files = Array.isArray(data.changedFiles) ? data.changedFiles : [];
+      setGhStatus({
+        tokenConfigured: Boolean(data.tokenConfigured),
+        repo: data.repo,
+        branch: data.branch || targetBranch,
+        branchExists: data.branchExists,
+        behindMain: Boolean(data.behindMain),
+        mainHeadSha: data.mainHeadSha,
+        remoteHeadSha: data.remoteHeadSha,
+        remoteHeadMessage: data.remoteHeadMessage,
+        changedFiles: files,
+        unchangedCount: data.unchangedCount,
+        message: data.message,
+      });
+      setSelectedPublishPaths(files.map((f: any) => f.path));
+    } catch (err: any) {
+      setPublishResult({ ok: false, message: err?.message || 'Unable to scan workspace.' });
+    } finally {
+      setIsScanningGitHub(false);
+    }
+  };
+
+  const handleSelectPublishBranch = (nextBranch: 'beta' | 'main') => {
+    setPublishBranch(nextBranch);
+    if (nextBranch === 'beta') {
+      // Beta testing defaults to Android APK + Worker API without touching production Web/EXE
+      setPublishChannel('apk', true);
+      setPublishChannel('worker', true);
+      setPublishChannel('web', false);
+      setPublishChannel('exe', false);
+    }
+    if (adminBearerToken) {
+      void scanWorkspaceForGitHub(adminBearerToken, nextBranch);
+    }
+  };
+
+  useEffect(() => {
+    if (adminBearerToken) {
+      void scanWorkspaceForGitHub(adminBearerToken, publishBranch);
+    }
+  }, [adminBearerToken]);
+
+  useEffect(() => {
+    if (localAdminToken && !adminBearerToken) {
+      setAdminBearerToken(localAdminToken);
+    }
+  }, [localAdminToken, adminBearerToken]);
+
+  const handleSuperAdminUnlock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminPassInput.trim()) return;
+    setIsAuthenticatingAdmin(true);
+    setAdminAuthError(null);
+    try {
+      // Always try /api/admin/login first — it verifies against BOTH local config and live production api.safetylink.online
+      const loginRes = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'safetylink', password: adminPassInput }),
+      });
+      const loginData = await loginRes.json().catch(() => ({}));
+      const unlockedToken = loginData?.localToken || loginData?.token;
+      if (loginRes.ok && unlockedToken) {
+        setAdminBearerToken(unlockedToken);
+        setAdminPassInput('');
+        await checkAdminAuthStatus();
+        addToast('Super Admin server session unlocked.', 'success');
+        return;
+      }
+      // If local server has no password configured yet and production check failed, surface clear error
+      setAdminAuthError(loginData?.error || `Authentication failed (HTTP ${loginRes.status})`);
+    } catch (err: any) {
+      setAdminAuthError(err?.message || 'Authentication error');
+    } finally {
+      setIsAuthenticatingAdmin(false);
+    }
+  };
+
+  const handlePublishWorkspaceToGitHub = async () => {
+    const canSyncBeta = publishBranch === 'beta' && Boolean(ghStatus?.behindMain);
+    if (!adminBearerToken || (selectedPublishPaths.length === 0 && !canSyncBeta)) return;
+    setIsPublishingGitHub(true);
+    setPublishResult(null);
+    try {
+      const res = await fetch('/api/admin/github/publish', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminBearerToken}`,
+        },
+        body: JSON.stringify({
+          branch: publishBranch,
+          commitMessage: publishMessage.trim() || 'Publish verified SafetyLink workspace updates',
+          selectedPaths: selectedPublishPaths,
+          channels:
+            publishBranch === 'beta'
+              ? { web: false, exe: false, apk: publishChannels.apk, worker: publishChannels.worker }
+              : publishChannels,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401 || res.status === 403) {
+        setAdminBearerToken('');
+        setAdminAuthError('Super Admin session expired. Please unlock again.');
+        return;
+      }
+      if (!res.ok || !data?.ok) {
+        setPublishResult({ ok: false, message: data?.error || `Publish failed (HTTP ${res.status})` });
+        addToast(data?.error || 'GitHub publish failed', 'error');
+        return;
+      }
+      const publishedBranch = data.branch || publishBranch;
+      setPublishResult({
+        ok: true,
+        branch: publishedBranch,
+        message: data.message || `Published commit ${data.commitSha} to ${publishedBranch}`,
+        commitUrl: data.commitUrl,
+        commitSha: data.commitSha,
+      });
+      addAuditLog('SYSTEM', 'INFO', `Published workspace to SafetyLink-Core ${publishedBranch}`, data.commitSha || '');
+      addToast(
+        publishedBranch === 'beta'
+          ? `Published to SafetyLink-Core BETA (${data.commitSha || ''}) — Test APK build queued!`
+          : `Published ${data.filesPublished?.length || 0} file(s) to SafetyLink-Core main!`,
+        'success'
+      );
+      await scanWorkspaceForGitHub(adminBearerToken, publishBranch);
+    } catch (err: any) {
+      setPublishResult({ ok: false, message: err?.message || 'Network error while publishing' });
+    } finally {
+      setIsPublishingGitHub(false);
+    }
+  };
+
   const triggerRelease = async () => {
-    if (!githubToken) return;
+    if (!adminBearerToken) return;
+    const selectedWorkflows: string[] = [];
+    if (publishChannels.web && publishBranch === 'main') selectedWorkflows.push('deploy-safetylink-web.yml');
+    if (publishChannels.worker) selectedWorkflows.push('deploy-worker.yml');
+    if (publishChannels.apk) selectedWorkflows.push('build-apk.yml');
+    if (publishChannels.exe && publishBranch === 'main') selectedWorkflows.push('build-electron.yml');
+    if (selectedWorkflows.length === 0) {
+      addToast(
+        publishBranch === 'beta'
+          ? 'Select Android APK or Worker API to trigger Beta CI.'
+          : 'Select at least one target publish channel first.',
+        'error'
+      );
+      return;
+    }
     setReleaseStatus('triggering');
     try {
-      const workflows = ['build-apk.yml', 'build-electron.yml', 'deploy-safetylink-web.yml'];
-      let allOk = true;
-      for (const wf of workflows) {
-        const res = await fetch(`https://api.github.com/repos/Charesmagna/SafetyLink-Core/actions/workflows/${wf}/dispatches`, {
-          method: 'POST',
-          headers: {
-            'Accept': 'application/vnd.github.v3+json',
-            'Authorization': `Bearer ${githubToken.trim()}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({ ref: 'main' })
-        });
-        if (!res.ok) {
-          allOk = false;
-        }
-      }
+      const res = await fetch('/api/admin/github/dispatch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminBearerToken}`,
+        },
+        body: JSON.stringify({
+          branch: publishBranch,
+          workflows: selectedWorkflows,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      const allOk = res.ok && Boolean(data?.ok);
       setReleaseStatus(allOk ? 'ok' : 'fail');
-      addAuditLog('SYSTEM', allOk ? 'INFO' : 'WARN', allOk ? 'OTA Release Workflows Triggered' : 'OTA Release Workflows Failed', '');
-      setTimeout(() => setReleaseStatus('idle'), 5000);
-    } catch (err) {
+      addAuditLog(
+        'SYSTEM',
+        allOk ? 'INFO' : 'WARN',
+        allOk ? `OTA Release Workflows Triggered (${publishBranch})` : `OTA Release Workflows Failed (${publishBranch})`,
+        selectedWorkflows.join(', ')
+      );
+      setTimeout(() => setReleaseStatus('idle'), 6000);
+    } catch {
       setReleaseStatus('fail');
-      setTimeout(() => setReleaseStatus('idle'), 5000);
+      setTimeout(() => setReleaseStatus('idle'), 6000);
+    }
+  };
+
+  const [liveTestBusy, setLiveTestBusy] = useState<'idle' | 'fcm' | 'smsgate' | 'both'>('idle');
+  const triggerLiveDiagnosticWorkflows = async (mode: 'fcm' | 'smsgate' | 'both') => {
+    if (!adminBearerToken) return;
+    const workflows =
+      mode === 'fcm'
+        ? ['test-fcm-auth.yml']
+        : mode === 'smsgate'
+        ? ['test-sms-gateway.yml']
+        : ['test-fcm-auth.yml', 'test-sms-gateway.yml'];
+    setLiveTestBusy(mode);
+    try {
+      const res = await fetch('/api/admin/github/dispatch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminBearerToken}`,
+        },
+        body: JSON.stringify({ workflows }),
+      });
+      const data = await res.json().catch(() => ({}));
+      const allOk = res.ok && Boolean(data?.ok);
+      addAuditLog(
+        'SYSTEM',
+        allOk ? 'INFO' : 'WARN',
+        allOk ? 'Live Diagnostic Tests Dispatched' : 'Live Diagnostic Dispatch Failed',
+        workflows.join(', ')
+      );
+      addToast(
+        allOk
+          ? `Dispatched live test workflow(s): ${workflows.join(', ')}`
+          : data?.error || 'Could not dispatch live test workflow(s).',
+        allOk ? 'success' : 'error'
+      );
+    } catch {
+      addToast('Network error dispatching live test workflows.', 'error');
+    } finally {
+      setLiveTestBusy('idle');
     }
   };
 
@@ -216,13 +518,41 @@ export const AdminPanel: React.FC = () => {
     web: editorialWeb,
     apk: editorialApk,
     exe: editorialExe,
+    sections: editorialSections,
+    publishChannels,
+    setPublishChannel,
+    lastSavedAt: editorialLastSavedAt,
+    lastWorkspaceFiles: editorialWorkspaceFiles,
+    getPendingChanges: getEditorialPendingChanges,
     updateField: updateEditorialField,
+    toggleSectionVisibility: toggleEditorialSectionVisibility,
     saveDraft: saveEditorialDraft,
     publishLive: publishEditorialLive,
     resetToDefaults: resetEditorialDefaults,
+    fetchRemoteState: fetchEditorialState,
     isSaving: isEditorialSaving,
-    isPublishing: isEditorialPublishing
+    isPublishing: isEditorialPublishing,
   } = useEditorialStore();
+
+  const [editorialReleaseNotes, setEditorialReleaseNotes] = useState('');
+  const [editorialPushToGithub, setEditorialPushToGithub] = useState(true);
+  const [editorialStatusBanner, setEditorialStatusBanner] = useState<{
+    ok: boolean;
+    message: string;
+    commitSha?: string;
+    commitUrl?: string;
+    workspaceFiles?: string[];
+  } | null>(null);
+
+  useEffect(() => {
+    void fetchEditorialState();
+  }, [fetchEditorialState]);
+
+  const editorialPendingChanges = getEditorialPendingChanges();
+  const hasAnyPublishChannelSelected =
+    publishBranch === 'beta'
+      ? publishChannels.apk || publishChannels.worker
+      : publishChannels.web || publishChannels.apk || publishChannels.exe || publishChannels.worker;
 
   const handleDownloadCsv = () => {
     const headers = 'ID,Full Name,Username,Phone,WhatsApp,Email,Org Code,Org Name,Role,Status,Registration Date,Home Address,Work Address,Preferred Hospital,Medical Notes,Emergency Contacts,Live SMS Enabled\n';
@@ -363,7 +693,7 @@ export const AdminPanel: React.FC = () => {
 
       {/* Admin Nav Bar */}
       <nav className="bg-slate-900/50 border-b border-slate-900 flex p-1 justify-start gap-1 overflow-x-auto relative z-10">
-        {(['OVERVIEW', 'EDITORIAL', 'USERS', 'CLIENTS', 'R2_MEDIA', 'ORGANIZATIONS', 'PANICS', 'FLEET', 'SETTINGS', 'ADVANCED_ROLES'] as AdminTab[]).map((tab) => (
+        {(['OVERVIEW', 'GLOBE_3D', 'LAUNCH', 'EDITORIAL', 'USERS', 'CLIENTS', 'R2_MEDIA', 'ORGANIZATIONS', 'PANICS', 'FLEET', 'SETTINGS', 'ADVANCED_ROLES'] as AdminTab[]).map((tab) => (
           <button
             key={tab}
             onClick={() => {
@@ -376,7 +706,9 @@ export const AdminPanel: React.FC = () => {
                 : 'text-slate-400 hover:text-slate-200'
             }`}
           >
-            {tab === 'EDITORIAL' ? '🎨 edit environment (studio)' :
+            {tab === 'GLOBE_3D' ? '🌐 3d command globe' :
+             tab === 'LAUNCH' ? '🚀 launch readiness' :
+             tab === 'EDITORIAL' ? '🎨 edit environment (studio)' :
              tab === 'PANICS' ? '🚨 distress signals' :
              tab === 'ORGANIZATIONS' ? '🏢 organizations' :
              tab === 'USERS' ? '👥 registered users' :
@@ -398,9 +730,68 @@ export const AdminPanel: React.FC = () => {
       {/* Content Body */}
       <main className="flex-1 overflow-y-auto min-h-0 max-w-5xl w-full mx-auto p-4 md:p-6 space-y-6 relative z-10">
         
+        {/* TAB: 3D GLOBAL OPERATIONS COMMAND GLOBE */}
+        {activeTab === 'GLOBE_3D' && (
+          <div className="space-y-4 animate-fadeIn text-left">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-black font-mono text-amber-400 uppercase tracking-wider">
+                  SafetyLink 3D Global Operations Network Globe
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Interactive orbital visualization of active organizations, regional PoPs, LEO relay satellites, and live emergency alert arcs.
+                </p>
+              </div>
+            </div>
+            <SceneErrorBoundary title="3D Global Operations Globe" heightClass="h-[620px]">
+              <Suspense
+                fallback={
+                  <div className="h-[620px] rounded-2xl bg-[#040914] border border-slate-800 flex items-center justify-center text-xs font-mono text-amber-400">
+                    Initializing 3D Command Globe...
+                  </div>
+                }
+              >
+                <CommandGlobe3DScene heightClass="h-[620px]" />
+              </Suspense>
+            </SceneErrorBoundary>
+          </div>
+        )}
+
         {/* TAB 1: OVERVIEW */}
         {activeTab === 'OVERVIEW' && (
           <div className="space-y-6 animate-fadeIn text-left">
+
+            {/* Live 3D Operations Globe Preview Card */}
+            <div className="rounded-2xl bg-slate-950 border border-slate-800 p-4 space-y-3 shadow-xl">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-black font-mono text-amber-400 uppercase tracking-wider">
+                    Live 3D Network Command Globe
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    Click any glowing node tower to focus &amp; inspect organization health or active distress arcs.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('GLOBE_3D')}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-mono font-bold text-amber-300 uppercase"
+                >
+                  Expand Full Globe →
+                </button>
+              </div>
+              <SceneErrorBoundary title="3D Network Command Globe" heightClass="h-[380px]">
+                <Suspense
+                  fallback={
+                    <div className="h-[380px] rounded-2xl bg-[#040914] border border-slate-800 flex items-center justify-center text-xs font-mono text-amber-400">
+                      Loading 3D Network Command Globe...
+                    </div>
+                  }
+                >
+                  <CommandGlobe3DScene heightClass="h-[380px]" />
+                </Suspense>
+              </SceneErrorBoundary>
+            </div>
             
             {/* Platform Studio Visual Customizer Card */}
             <div className="p-5 rounded-2xl bg-gradient-to-r from-amber-950/40 via-slate-900 to-red-950/30 border border-amber-500/40 flex flex-col md:flex-row items-center justify-between gap-4 shadow-xl">
@@ -545,72 +936,458 @@ export const AdminPanel: React.FC = () => {
 
             {/* IoT Dashboard Integration */}
             <div className="glass-panel p-6 space-y-4 text-left">
-              <div>
-                <h3 className="text-sm font-bold text-slate-200">IoT Dashboard Integration</h3>
-                <p className="text-xs text-slate-400 leading-relaxed mt-1">
-                  Every real (non-drill) SOS trigger pushes incident telemetry to your IoT Dashboard,
-                  giving org-wide visibility on your dashboard. Paste your device access token below --
-                  it's stored only on this device, never committed to the repo.
-                </p>
+              <div className="flex items-start justify-between gap-3 flex-wrap">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-200">ThingsBoard Cloud HTTP Integration (Server-Side)</h3>
+                  <p className="text-xs text-slate-400 leading-relaxed mt-1">
+                    Every real (non-drill) SOS trigger pushes per-installation telemetry (<span className="font-mono text-slate-200">{tbInstallDeviceId}</span>) through the SafetyLink backend proxy.
+                    Credentials are never stored in browser storage — configure <span className="font-mono text-emerald-300">THINGSBOARD_HTTP_INTEGRATION_KEY</span> exclusively as a server / Cloudflare Worker secret.
+                  </p>
+                </div>
+                <span className={`px-2.5 py-1 rounded-full text-[10px] font-mono font-bold uppercase border ${
+                  tbStatus?.configured
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                }`}>
+                  {tbStatus?.configured ? 'Server Key Configured' : 'Awaiting Server Secret'}
+                </span>
               </div>
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  type="text"
-                  value={tbTokenInput}
-                  onChange={(e) => setTbTokenInput(e.target.value)}
-                  placeholder="IoT Device Access Token"
-                  className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs font-mono text-slate-200 placeholder-slate-600"
-                />
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-xl p-3">
+                <div className="text-[11px] font-mono text-slate-400 space-y-0.5">
+                  <div>Mode: <span className="text-slate-200">HTTP Integration · Per-Installation Identity</span></div>
+                  <div>Device ID: <span className="text-cyan-300">{tbInstallDeviceId}</span> · Host: <span className="text-slate-200">{tbStatus?.host || 'thingsboard.cloud'}</span></div>
+                </div>
                 <button
-                  onClick={() => setThingsBoardToken(tbTokenInput.trim())}
-                  className="px-4 py-2 text-[10px] font-mono font-bold rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 transition-colors"
+                  disabled={tbTestStatus === 'sending'}
+                  onClick={handleRunThingsBoardTest}
+                  className="px-4 py-2 text-[10px] font-mono font-bold rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:bg-slate-800 disabled:text-slate-500 text-white transition-colors whitespace-nowrap"
                 >
-                  SAVE
-                </button>
-                <button
-                  disabled={!thingsBoardToken || tbTestStatus === 'sending'}
-                  onClick={async () => {
-                    setTbTestStatus('sending');
-                    const ok = await sendTestEvent(thingsBoardToken);
-                    setTbTestStatus(ok ? 'ok' : 'fail');
-                    addAuditLog('SYSTEM', ok ? 'INFO' : 'WARN', ok ? 'IoT test event sent' : 'IoT test event failed', '');
-                  }}
-                  className="px-4 py-2 text-[10px] font-mono font-bold rounded-xl bg-emerald-700 hover:bg-emerald-600 disabled:bg-slate-800 disabled:text-slate-600 text-white transition-colors whitespace-nowrap"
-                >
-                  {tbTestStatus === 'sending' ? 'SENDING...' : 'SEND TEST EVENT'}
+                  {tbTestStatus === 'sending' ? 'VERIFYING...' : 'RUN LIVE SERVER TEST'}
                 </button>
               </div>
-              {tbTestStatus === 'ok' && <p className="text-[10px] text-emerald-400 font-mono">✓ Delivered -- check the Latest Telemetry tab on your IoT Dashboard.</p>}
-              {tbTestStatus === 'fail' && <p className="text-[10px] text-red-400 font-mono">✗ Failed to reach IoT Dashboard. Check the token and your connection.</p>}
+              {tbTestStatus === 'ok' && <p className="text-[10px] text-emerald-400 font-mono">✓ {tbTestMessage}</p>}
+              {tbTestStatus === 'fail' && <p className="text-[10px] text-amber-400 font-mono">✗ {tbTestMessage}</p>}
             </div>
 
-            {/* OTA Release Management */}
-            <div className="glass-panel p-6 space-y-4 text-left">
-              <div>
-                <h3 className="text-sm font-bold text-slate-200">Over-The-Air (OTA) Release Management</h3>
-                <p className="text-xs text-slate-400 leading-relaxed mt-1">
-                  Trigger the GitHub Actions workflows to build and publish a new release of SafetyLink (APK, EXE, and Web).
-                  Requires a GitHub Personal Access Token with repo workflow permissions.
-                </p>
-              </div>
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  type="password"
-                  value={githubToken}
-                  onChange={(e) => setGithubToken(e.target.value)}
-                  placeholder="GitHub Personal Access Token (PAT)"
-                  className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs font-mono text-slate-200 placeholder-slate-600"
-                />
-                <button
-                  disabled={!githubToken || releaseStatus === 'triggering'}
-                  onClick={triggerRelease}
-                  className="px-4 py-2 text-[10px] font-mono font-bold rounded-xl bg-purple-700 hover:bg-purple-600 disabled:bg-slate-800 disabled:text-slate-600 text-white transition-colors whitespace-nowrap"
+            {/* Secure Server-Side GitHub Publisher & OTA Release Management */}
+            <div className="glass-panel p-6 space-y-4 text-left border border-purple-500/20">
+              <div className="flex items-start justify-between gap-3 flex-wrap">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
+                    <span>🚀</span> Super Admin GitHub Publisher &amp; OTA Release Deck
+                  </h3>
+                  <p className="text-xs text-slate-400 leading-relaxed mt-1">
+                    Choose whether to push to <span className="font-mono text-amber-300">beta (Test APK)</span> or <span className="font-mono text-emerald-300">main (Official v1 Production)</span> on <span className="font-mono text-slate-200">Charesmagna/SafetyLink-Core</span> using your server-side secret (<span className="font-mono text-emerald-300">GITHUB_TOKEN</span>). Secrets never enter the browser.
+                  </p>
+                </div>
+                <span
+                  className={`px-2.5 py-1 rounded-full text-[9px] font-mono font-bold border ${
+                    authStatus?.githubSecretConfigured
+                      ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-300'
+                      : 'bg-amber-950/70 border-amber-500/40 text-amber-300'
+                  }`}
                 >
-                  {releaseStatus === 'triggering' ? 'TRIGGERING...' : 'PUBLISH RELEASE'}
-                </button>
+                  {authStatus?.githubSecretConfigured ? '● SERVER GITHUB SECRET ACTIVE' : '○ SET GITHUB_TOKEN IN SETTINGS → SECRETS'}
+                </span>
               </div>
-              {releaseStatus === 'ok' && <p className="text-[10px] text-emerald-400 font-mono">✓ Workflows triggered successfully. Check the GitHub Actions tab.</p>}
-              {releaseStatus === 'fail' && <p className="text-[10px] text-red-400 font-mono">✗ Failed to trigger workflows. Ensure your PAT has the correct permissions.</p>}
+
+              {/* Live Official v1 vs Beta Release Parity & Direct Download Strip */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div className="bg-slate-950/80 border border-emerald-500/25 rounded-xl p-3 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[9px] font-mono font-black uppercase text-emerald-400">Official v1 (main)</span>
+                      {releaseChannels.sameBuildAsTesting && (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/30 text-[8px] font-mono text-emerald-300">
+                          MATCHES BETA
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs font-mono font-bold text-slate-100 mt-0.5">
+                      {releaseChannels.stable.version}
+                      {releaseChannels.stable.sizeMb ? (
+                        <span className="text-[10px] font-normal text-slate-400 ml-1.5">({releaseChannels.stable.sizeMb} MB)</span>
+                      ) : null}
+                    </div>
+                  </div>
+                  <a
+                    href={releaseChannels.stable.apkUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-2.5 py-1.5 rounded-lg bg-emerald-950/80 hover:bg-emerald-900/80 border border-emerald-500/40 text-[9px] font-mono font-bold text-emerald-200 uppercase shrink-0"
+                  >
+                    ⬇ v1 APK
+                  </a>
+                </div>
+                <div className="bg-slate-950/80 border border-amber-500/25 rounded-xl p-3 flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[9px] font-mono font-black uppercase text-amber-400">Beta / Test (beta)</span>
+                      {releaseChannels.testingAhead && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-950/90 border border-amber-500/40 text-[8px] font-mono text-amber-300">
+                          BETA AHEAD
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs font-mono font-bold text-slate-100 mt-0.5">
+                      {releaseChannels.testing.version}
+                      <span className="text-[10px] font-normal text-slate-400 ml-1.5">(Test Track)</span>
+                    </div>
+                  </div>
+                  <a
+                    href={releaseChannels.testing.apkUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-2.5 py-1.5 rounded-lg bg-amber-950/80 hover:bg-amber-900/80 border border-amber-500/40 text-[9px] font-mono font-bold text-amber-200 uppercase shrink-0"
+                  >
+                    ⬇ Beta APK
+                  </a>
+                </div>
+              </div>
+
+              {!adminBearerToken ? (
+                <form onSubmit={handleSuperAdminUnlock} className="bg-slate-950/80 border border-slate-800 rounded-2xl p-4 space-y-3">
+                  <div className="text-xs font-bold text-slate-200">
+                    Unlock Super Admin Server Publisher
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Enter your Super Admin password (<span className="font-mono text-slate-200">safetylink</span>) to authorize publishing to Charesmagna/SafetyLink-Core. Verified server-side against production SafetyLink auth.
+                  </p>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="password"
+                      value={adminPassInput}
+                      onChange={(e) => setAdminPassInput(e.target.value)}
+                      placeholder="Enter your Super Admin password"
+                      className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-slate-100 placeholder-slate-500"
+                      required
+                    />
+                    <button
+                      type="submit"
+                      disabled={isAuthenticatingAdmin || !adminPassInput.trim()}
+                      className="px-4 py-2 text-[10px] font-mono font-bold rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-black uppercase whitespace-nowrap"
+                    >
+                      {isAuthenticatingAdmin ? 'VERIFYING...' : 'UNLOCK PUBLISHER'}
+                    </button>
+                  </div>
+                  {adminAuthError && <p className="text-[10px] font-mono text-red-400">{adminAuthError}</p>}
+                </form>
+              ) : (
+                <div className="space-y-4">
+                  {/* Target Release Branch Selector: Beta (Test) vs Main (Official v1) */}
+                  <div className="bg-slate-950/85 border border-slate-800 rounded-xl p-3 space-y-2">
+                    <div className="flex items-center justify-between text-[10px] font-mono">
+                      <span className="text-slate-200 font-bold uppercase">1. Choose Release Destination (Branch)</span>
+                      <span className="text-slate-400">
+                        Active target: <strong className={publishBranch === 'beta' ? 'text-amber-300' : 'text-emerald-300'}>{publishBranch.toUpperCase()}</strong>
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectPublishBranch('beta')}
+                        className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${
+                          publishBranch === 'beta'
+                            ? 'bg-amber-950/50 border-amber-400/70 ring-1 ring-amber-400/40'
+                            : 'bg-slate-900/60 border-slate-800 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-mono font-black text-amber-300">🧪 BETA / TEST CHANNEL</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[8px] font-mono font-bold uppercase ${publishBranch === 'beta' ? 'bg-amber-500 text-black' : 'bg-slate-800 text-slate-400'}`}>
+                            branch: beta
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-slate-300 mt-1 leading-snug">
+                          Pushes to <span className="font-mono text-amber-200">beta</span> and builds ONLY the Beta Test APK (<span className="font-mono">/download/beta/safetylink.apk</span>). Official v1 stays untouched.
+                        </p>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleSelectPublishBranch('main')}
+                        className={`text-left p-3 rounded-xl border transition-all cursor-pointer ${
+                          publishBranch === 'main'
+                            ? 'bg-emerald-950/50 border-emerald-400/70 ring-1 ring-emerald-400/40'
+                            : 'bg-slate-900/60 border-slate-800 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-mono font-black text-emerald-300">🛡️ OFFICIAL v1 PRODUCTION</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[8px] font-mono font-bold uppercase ${publishBranch === 'main' ? 'bg-emerald-500 text-black' : 'bg-slate-800 text-slate-400'}`}>
+                            branch: main
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-slate-300 mt-1 leading-snug">
+                          Live release to all users — updates <span className="font-mono text-emerald-200">safetylink.online</span>, Worker API, Official v1 APK &amp; mirrors latest to Beta.
+                        </p>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 flex-wrap bg-slate-950/70 border border-slate-800 rounded-xl p-3 text-[10px] font-mono">
+                    <div className="text-slate-300">
+                      <span className={publishBranch === 'beta' ? 'text-amber-300 font-bold' : 'text-emerald-300 font-bold'}>
+                        {publishBranch}
+                      </span>{' '}
+                      HEAD:{' '}
+                      <span className="text-emerald-300 font-bold">{ghStatus?.remoteHeadSha || '—'}</span>
+                      {ghStatus?.remoteHeadMessage && (
+                        <span className="text-slate-500 ml-2 truncate">({ghStatus.remoteHeadMessage.slice(0, 55)})</span>
+                      )}
+                      {publishBranch === 'beta' && ghStatus?.behindMain && (
+                        <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-950 border border-amber-500/40 text-amber-300">
+                          Will auto-sync main ({ghStatus.mainHeadSha}) → beta
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isScanningGitHub}
+                      onClick={() => void scanWorkspaceForGitHub(adminBearerToken, publishBranch)}
+                      className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 font-bold uppercase disabled:opacity-50"
+                    >
+                      {isScanningGitHub ? 'SCANNING...' : '🔄 SCAN CHANGED FILES'}
+                    </button>
+                  </div>
+
+                  {ghStatus && !ghStatus.tokenConfigured ? (
+                    <div className="p-3 rounded-xl bg-amber-950/50 border border-amber-500/30 text-xs text-amber-200">
+                      {ghStatus.message || 'Add GITHUB_TOKEN (or GITHUB_PAT) in Settings → Secrets, then click Scan Changed Files.'}
+                    </div>
+                  ) : (
+                    <>
+                      {/* Changed Files Checklist */}
+                      <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-2">
+                        <div className="flex items-center justify-between text-[10px] font-mono">
+                          <span className="text-slate-300 font-bold uppercase">
+                            Changed Workspace Files ({selectedPublishPaths.length} / {ghStatus?.changedFiles.length || 0} selected)
+                          </span>
+                          {ghStatus && ghStatus.changedFiles.length > 0 && (
+                            <div className="flex gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedPublishPaths(ghStatus.changedFiles.map((f) => f.path))}
+                                className="text-blue-400 hover:text-blue-300 underline"
+                              >
+                                Select all
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedPublishPaths([])}
+                                className="text-slate-400 hover:text-slate-200 underline"
+                              >
+                                Clear
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {!ghStatus || isScanningGitHub ? (
+                          <p className="text-[10px] font-mono text-slate-500 py-2">Comparing local workspace against SafetyLink-Core ({publishBranch})...</p>
+                        ) : ghStatus.changedFiles.length === 0 ? (
+                          <p className="text-[10px] font-mono text-emerald-400 py-2">
+                            {publishBranch === 'beta' && ghStatus.behindMain
+                              ? `✓ Local workspace matches main (${ghStatus.mainHeadSha}). Click Publish below to sync main → beta and build a fresh Beta APK.`
+                              : `✓ Workspace matches SafetyLink-Core ${publishBranch} — no pending file changes.`}
+                          </p>
+                        ) : (
+                          <div className="max-h-48 overflow-y-auto space-y-1 pr-1">
+                            {ghStatus.changedFiles.map((file) => {
+                              const checked = selectedPublishPaths.includes(file.path);
+                              return (
+                                <label
+                                  key={file.path}
+                                  className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-slate-900/70 hover:bg-slate-900 border border-slate-800/70 text-[10px] font-mono cursor-pointer"
+                                >
+                                  <span className="flex items-center gap-2 min-w-0">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={(e) => {
+                                        setSelectedPublishPaths((prev) =>
+                                          e.target.checked
+                                            ? Array.from(new Set([...prev, file.path]))
+                                            : prev.filter((p) => p !== file.path),
+                                        );
+                                      }}
+                                      className="accent-emerald-500"
+                                    />
+                                    <span className="text-slate-200 truncate">{file.path}</span>
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[8px] font-bold uppercase shrink-0 ${
+                                      file.status === 'added'
+                                        ? 'bg-emerald-950 text-emerald-300 border border-emerald-500/30'
+                                        : 'bg-blue-950 text-blue-300 border border-blue-500/30'
+                                    }`}
+                                  >
+                                    {file.status}
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Target Publish Channels Selector */}
+                      <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-2">
+                        <div className="flex items-center justify-between text-[10px] font-mono">
+                          <span className="text-slate-300 font-bold uppercase">2. Target Build Channels</span>
+                          <span className="text-slate-500">
+                            {publishBranch === 'beta' ? 'Beta builds Test APK + optional Worker API' : 'Only selected channels build & deploy'}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          {([
+                            { key: 'web', label: '🌐 Website', sub: publishBranch === 'beta' ? 'Main only' : 'Landing & Web App' },
+                            { key: 'apk', label: '📱 Android APK', sub: publishBranch === 'beta' ? 'Beta Test APK' : 'Official v1 + Beta' },
+                            { key: 'exe', label: '💻 Windows EXE', sub: publishBranch === 'beta' ? 'Main only' : 'Desktop Console' },
+                            { key: 'worker', label: '⚡ Worker API', sub: 'Cloudflare Edge' },
+                          ] as const).map((ch) => {
+                            const disabledOnBeta = publishBranch === 'beta' && (ch.key === 'web' || ch.key === 'exe');
+                            const active = !disabledOnBeta && publishChannels[ch.key];
+                            return (
+                              <label
+                                key={ch.key}
+                                className={`flex items-start gap-2 p-2 rounded-lg border text-[10px] font-mono transition-colors ${
+                                  disabledOnBeta
+                                    ? 'bg-slate-950/40 border-slate-900 text-slate-600 cursor-not-allowed opacity-60'
+                                    : active
+                                    ? publishBranch === 'beta'
+                                      ? 'bg-amber-950/40 border-amber-500/50 text-amber-200 cursor-pointer'
+                                      : 'bg-emerald-950/50 border-emerald-500/50 text-emerald-200 cursor-pointer'
+                                    : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:border-slate-700 cursor-pointer'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  disabled={disabledOnBeta}
+                                  checked={active}
+                                  onChange={(e) => setPublishChannel(ch.key, e.target.checked)}
+                                  className={publishBranch === 'beta' ? 'accent-amber-500 mt-0.5' : 'accent-emerald-500 mt-0.5'}
+                                />
+                                <span className="min-w-0">
+                                  <span className="font-bold block truncate">{ch.label}</span>
+                                  <span className="text-[8px] text-slate-400 block truncate">{ch.sub}</span>
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Commit Message + Publish & Workflow Trigger Buttons */}
+                      <div className="space-y-2.5">
+                        <input
+                          type="text"
+                          value={publishMessage}
+                          onChange={(e) => setPublishMessage(e.target.value)}
+                          placeholder={`Commit message for SafetyLink-Core (${publishBranch})...`}
+                          className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs font-mono text-slate-200 placeholder-slate-600"
+                        />
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <button
+                            type="button"
+                            disabled={
+                              isPublishingGitHub ||
+                              (selectedPublishPaths.length === 0 && !(publishBranch === 'beta' && ghStatus?.behindMain)) ||
+                              !hasAnyPublishChannelSelected
+                            }
+                            onClick={() => void handlePublishWorkspaceToGitHub()}
+                            className={`flex-1 px-4 py-2.5 text-[10px] font-mono font-black rounded-xl disabled:bg-slate-800 disabled:text-slate-500 text-black uppercase transition-colors cursor-pointer ${
+                              publishBranch === 'beta'
+                                ? 'bg-amber-500 hover:bg-amber-400'
+                                : 'bg-emerald-600 hover:bg-emerald-500'
+                            }`}
+                          >
+                            {isPublishingGitHub
+                              ? `PUBLISHING TO ${publishBranch.toUpperCase()}...`
+                              : publishBranch === 'beta'
+                              ? selectedPublishPaths.length > 0
+                                ? `🧪 PUBLISH ${selectedPublishPaths.length} FILE(S) TO BETA (TEST)`
+                                : '🧪 SYNC MAIN → BETA & BUILD TEST APK'
+                              : `🚀 PUBLISH ${selectedPublishPaths.length} FILE(S) TO MAIN (OFFICIAL v1)`}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={releaseStatus === 'triggering' || !hasAnyPublishChannelSelected}
+                            onClick={() => void triggerRelease()}
+                            className="px-4 py-2.5 text-[10px] font-mono font-bold rounded-xl bg-purple-700 hover:bg-purple-600 disabled:bg-slate-800 disabled:text-slate-600 text-white uppercase transition-colors whitespace-nowrap cursor-pointer"
+                          >
+                            {releaseStatus === 'triggering'
+                              ? `TRIGGERING ${publishBranch.toUpperCase()} CI...`
+                              : `⚡ TRIGGER ${publishBranch.toUpperCase()} CI`}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <span className="text-[9px] font-mono text-slate-400 uppercase font-bold">
+                            Live Delivery Tests:
+                          </span>
+                          <button
+                            type="button"
+                            disabled={liveTestBusy !== 'idle'}
+                            onClick={() => void triggerLiveDiagnosticWorkflows('fcm')}
+                            className="px-3 py-1.5 text-[10px] font-mono font-bold rounded-lg bg-cyan-950/70 hover:bg-cyan-900/70 border border-cyan-500/40 text-cyan-200 disabled:opacity-50 uppercase transition-colors cursor-pointer"
+                          >
+                            {liveTestBusy === 'fcm' ? 'Dispatching FCM...' : '🔔 Test FCM Auth'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={liveTestBusy !== 'idle'}
+                            onClick={() => void triggerLiveDiagnosticWorkflows('smsgate')}
+                            className="px-3 py-1.5 text-[10px] font-mono font-bold rounded-lg bg-amber-950/70 hover:bg-amber-900/70 border border-amber-500/40 text-amber-200 disabled:opacity-50 uppercase transition-colors cursor-pointer"
+                          >
+                            {liveTestBusy === 'smsgate' ? 'Dispatching SMSGate...' : '📲 Test SMSGate'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={liveTestBusy !== 'idle'}
+                            onClick={() => void triggerLiveDiagnosticWorkflows('both')}
+                            className="px-3 py-1.5 text-[10px] font-mono font-bold rounded-lg bg-emerald-950/70 hover:bg-emerald-900/70 border border-emerald-500/40 text-emerald-200 disabled:opacity-50 uppercase transition-colors cursor-pointer"
+                          >
+                            {liveTestBusy === 'both' ? 'Dispatching Both...' : '🚀 Run Both Live Tests'}
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+
+                  {publishResult && (
+                    <div
+                      className={`p-3 rounded-xl text-[10px] font-mono border ${
+                        publishResult.ok
+                          ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200'
+                          : 'bg-red-950/60 border-red-500/40 text-red-200'
+                      }`}
+                    >
+                      <div>{publishResult.message}</div>
+                      {publishResult.commitUrl && (
+                        <a
+                          href={publishResult.commitUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-emerald-300 underline mt-1 inline-block"
+                        >
+                          View commit {publishResult.commitSha} on GitHub →
+                        </a>
+                      )}
+                    </div>
+                  )}
+
+                  {releaseStatus === 'ok' && (
+                    <p className="text-[10px] text-emerald-400 font-mono">
+                      ✓ Selected CI workflows triggered on SafetyLink-Core ({publishBranch}).
+                    </p>
+                  )}
+                  {releaseStatus === 'fail' && (
+                    <p className="text-[10px] text-red-400 font-mono">
+                      ✗ Could not trigger all workflows. Check GitHub Actions permissions on your server secret.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Recent Activity & Security Action Audit Logs */}
@@ -651,17 +1428,22 @@ export const AdminPanel: React.FC = () => {
             {/* Top Overview & Launch Canvas Banner */}
             <div className="p-6 rounded-2xl bg-gradient-to-r from-amber-950/40 via-slate-900 to-red-950/30 border border-amber-500/40 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-xl">
               <div className="space-y-1">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <span className="text-xl">🎨</span>
                   <h2 className="text-sm font-black font-mono text-white uppercase tracking-wider">
-                    Platform Environment Studio (Multi-Target CMS)
+                    Platform Environment Studio (Multi-Channel CMS)
                   </h2>
                   <span className="px-2 py-0.5 rounded bg-emerald-950 text-emerald-400 border border-emerald-500/40 text-[9px] font-mono font-bold">
                     v{studioVersion} LIVE
                   </span>
+                  {editorialPendingChanges.length > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/50 text-[9px] font-mono font-bold">
+                      {editorialPendingChanges.length} UNSAVED CHANGE{editorialPendingChanges.length === 1 ? '' : 'S'}
+                    </span>
+                  )}
                 </div>
                 <p className="text-xs text-slate-400 max-w-2xl leading-relaxed">
-                  Interactively modify headlines, banners, tactical colors, and emergency copy across <strong>SafetyLink.online</strong>, <strong>Android APK</strong>, and <strong>Command Desktop EXE</strong>, then deploy live OTA updates directly to all devices.
+                  Edits write directly to <span className="font-mono text-slate-200">public/editorial-config.json</span> (tracked in Workspace Changes), update the live landing page/APK/EXE UI immediately, and can deploy selectively to <strong>Website</strong>, <strong>Android APK</strong>, <strong>Windows EXE</strong>, or <strong>Worker API</strong>.
                 </p>
               </div>
 
@@ -669,38 +1451,210 @@ export const AdminPanel: React.FC = () => {
                 <button
                   type="button"
                   onClick={async () => {
-                    const ok = await saveEditorialDraft();
-                    if (ok) addToast('Editorial draft saved successfully.', 'success');
+                    setEditorialStatusBanner(null);
+                    const res = await saveEditorialDraft(adminBearerToken || undefined);
+                    if (res.ok) {
+                      setEditorialStatusBanner({
+                        ok: true,
+                        message: `Saved configuration to workspace (${(res.workspaceFiles || ['public/editorial-config.json']).join(', ')}). It now appears in GitHub Publisher → Changed Workspace Files.`,
+                        workspaceFiles: res.workspaceFiles,
+                      });
+                      addToast('Saved to public/editorial-config.json!', 'success');
+                      if (adminBearerToken) void scanWorkspaceForGitHub(adminBearerToken);
+                    } else {
+                      setEditorialStatusBanner({ ok: false, message: res.error || 'Failed to save workspace config.' });
+                      addToast(res.error || 'Failed to save workspace config', 'error');
+                    }
                   }}
                   disabled={isEditorialSaving}
                   className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-mono text-xs font-bold transition-all"
                 >
-                  {isEditorialSaving ? 'Saving...' : '💾 Save Draft'}
+                  {isEditorialSaving ? 'Saving...' : '💾 Save to Workspace'}
                 </button>
                 <button
                   type="button"
                   onClick={async () => {
-                    const res = await publishEditorialLive(`Platform update v${studioVersion}`);
-                    if (res.success) addToast(`Published live to version v${res.version}`, 'success');
+                    setEditorialStatusBanner(null);
+                    const res = await publishEditorialLive({
+                      notes: editorialReleaseNotes.trim() || `Editorial update for ${editorialTargetPlatform.toUpperCase()}`,
+                      channels: publishChannels,
+                      pushToGitHub: editorialPushToGithub,
+                      bearerToken: adminBearerToken || undefined,
+                    });
+                    if (res.success) {
+                      setEditorialStatusBanner({
+                        ok: true,
+                        message: res.message || `Published v${res.version}`,
+                        commitSha: res.commitSha,
+                        commitUrl: res.commitUrl,
+                        workspaceFiles: res.workspaceFiles,
+                      });
+                      addToast(res.message || `Published v${res.version}`, 'success');
+                      if (adminBearerToken) void scanWorkspaceForGitHub(adminBearerToken);
+                    } else {
+                      setEditorialStatusBanner({ ok: false, message: res.error || 'Publish failed.' });
+                      addToast(res.error || 'Publish failed', 'error');
+                    }
                   }}
-                  disabled={isEditorialPublishing}
-                  className="px-4 py-2 rounded-xl bg-gradient-to-r from-red-600 to-amber-600 hover:from-red-500 hover:to-amber-500 text-white font-mono font-black text-xs uppercase tracking-wider shadow-lg shadow-red-950/50 transition-all cursor-pointer"
+                  disabled={isEditorialPublishing || !hasAnyPublishChannelSelected}
+                  className="px-4 py-2 rounded-xl bg-gradient-to-r from-red-600 to-amber-600 hover:from-red-500 hover:to-amber-500 disabled:opacity-40 text-white font-mono font-black text-xs uppercase tracking-wider shadow-lg shadow-red-950/50 transition-all cursor-pointer"
                 >
-                  {isEditorialPublishing ? 'Deploying...' : '🚀 Publish Live (OTA)'}
+                  {isEditorialPublishing ? 'Publishing...' : '🚀 Publish Selected Channels'}
                 </button>
                 <button
                   type="button"
                   onClick={() => setShowEditorialStudio(true)}
                   className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-mono font-bold text-xs uppercase tracking-wider transition-all flex items-center gap-1.5 shadow-md shadow-amber-950 cursor-pointer"
                 >
-                  <span>🖥️ Open Fullscreen Canvas</span>
+                  <span>🖥️ Fullscreen Canvas</span>
                 </button>
               </div>
             </div>
 
+            {/* Channel Selector + Live Workspace Configuration Changes Card */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Target Publish Channels */}
+              <div className="glass-panel p-4 rounded-2xl border border-emerald-500/20 space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-black font-mono text-emerald-300 uppercase tracking-wider">
+                    📡 Target Publish Channels
+                  </h3>
+                  <span className="text-[9px] font-mono text-slate-400">Choose where edits deploy</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {([
+                    { key: 'web', label: '🌐 Website / Landing', desc: 'safetylink.online' },
+                    { key: 'apk', label: '📱 Android APK', desc: 'Mobile APK build' },
+                    { key: 'exe', label: '💻 Windows EXE', desc: 'Desktop console' },
+                    { key: 'worker', label: '⚡ Worker API', desc: 'Cloudflare edge' },
+                  ] as const).map((ch) => {
+                    const active = publishChannels[ch.key];
+                    return (
+                      <label
+                        key={ch.key}
+                        className={`flex items-start gap-2 p-2.5 rounded-xl border text-xs font-mono cursor-pointer transition-all ${
+                          active
+                            ? 'bg-emerald-950/50 border-emerald-500/50 text-emerald-200'
+                            : 'bg-slate-950/70 border-slate-800 text-slate-400 hover:border-slate-700'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={active}
+                          onChange={(e) => setPublishChannel(ch.key, e.target.checked)}
+                          className="accent-emerald-500 mt-0.5"
+                        />
+                        <span className="min-w-0">
+                          <span className="font-bold text-[11px] block">{ch.label}</span>
+                          <span className="text-[9px] text-slate-400 block">{ch.desc}</span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+                <div className="space-y-2 pt-1">
+                  <input
+                    type="text"
+                    value={editorialReleaseNotes}
+                    onChange={(e) => setEditorialReleaseNotes(e.target.value)}
+                    placeholder="Release note (e.g. Updated landing hero headline & accent color)"
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-[11px] font-mono text-slate-200 placeholder-slate-500"
+                  />
+                  <label className="flex items-center gap-2 text-[10px] font-mono text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editorialPushToGithub}
+                      onChange={(e) => setEditorialPushToGithub(e.target.checked)}
+                      className="accent-emerald-500"
+                    />
+                    <span>
+                      Commit &amp; push <span className="text-emerald-300">public/editorial-config.json</span> to GitHub (<span className="text-slate-100">main</span>) &amp; run selected channels
+                    </span>
+                  </label>
+                </div>
+              </div>
+
+              {/* Pending Workspace & Configuration Changes */}
+              <div className="glass-panel p-4 rounded-2xl border border-amber-500/20 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-black font-mono text-amber-300 uppercase tracking-wider">
+                    🧾 Workspace &amp; Configuration Changes
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('SETTINGS');
+                      if (adminBearerToken) void scanWorkspaceForGitHub(adminBearerToken);
+                    }}
+                    className="text-[9px] font-mono font-bold text-blue-400 hover:text-blue-300 underline"
+                  >
+                    Open GitHub Publisher →
+                  </button>
+                </div>
+
+                {editorialPendingChanges.length === 0 ? (
+                  <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 text-[10px] font-mono text-slate-400 space-y-1">
+                    <div className="text-emerald-400 font-bold">✓ All edited fields match saved workspace config.</div>
+                    <div>
+                      Tracked files: <span className="text-slate-200">{(editorialWorkspaceFiles.length ? editorialWorkspaceFiles : ['public/editorial-config.json']).join(', ')}</span>
+                    </div>
+                    {editorialLastSavedAt && (
+                      <div className="text-slate-500">Last saved: {new Date(editorialLastSavedAt).toLocaleString()}</div>
+                    )}
+                    {ghStatus && ghStatus.changedFiles.length > 0 && (
+                      <div className="text-amber-300 pt-1">
+                        • {ghStatus.changedFiles.length} workspace file(s) currently pending push to GitHub main.
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="max-h-40 overflow-y-auto space-y-1.5 pr-1">
+                    {editorialPendingChanges.map((diff) => (
+                      <div
+                        key={`${diff.platform}:${diff.key}`}
+                        className="p-2 rounded-lg bg-slate-950/90 border border-amber-500/30 text-[10px] font-mono space-y-0.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-200">{diff.label}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[8px] uppercase">
+                            {diff.platform}
+                          </span>
+                        </div>
+                        <div className="text-slate-500 truncate">Before: {diff.before || '—'}</div>
+                        <div className="text-emerald-300 truncate">After: {diff.after || '—'}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {editorialStatusBanner && (
+                  <div
+                    className={`p-2.5 rounded-xl text-[10px] font-mono border ${
+                      editorialStatusBanner.ok
+                        ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200'
+                        : 'bg-red-950/60 border-red-500/40 text-red-200'
+                    }`}
+                  >
+                    <div>{editorialStatusBanner.message}</div>
+                    {editorialStatusBanner.commitUrl && (
+                      <a
+                        href={editorialStatusBanner.commitUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-emerald-300 underline mt-1 inline-block"
+                      >
+                        View commit {editorialStatusBanner.commitSha} on GitHub →
+                      </a>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
             {/* Target Platform Selector */}
-            <div className="flex items-center gap-2 border-b border-slate-900 pb-3">
-              <span className="text-[10px] font-mono font-bold text-slate-500 uppercase tracking-widest mr-2">Target Environment:</span>
+            <div className="flex items-center justify-between flex-wrap gap-2 border-b border-slate-900 pb-3">
+              <div className="flex items-center flex-wrap gap-2">
+                <span className="text-[10px] font-mono font-bold text-slate-500 uppercase tracking-widest mr-2">Editing Target:</span>
               {[
                 { id: 'web', name: '🌐 SafetyLink.online (Web)', desc: 'Official Public Gateway' },
                 { id: 'apk', name: '📱 Mobile APK (Android)', desc: 'Field & Student Devices' },
@@ -719,7 +1673,39 @@ export const AdminPanel: React.FC = () => {
                   {p.name}
                 </button>
               ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  resetEditorialDefaults(editorialTargetPlatform);
+                  addToast(`Reset ${editorialTargetPlatform.toUpperCase()} fields to defaults (save to apply).`, 'info');
+                }}
+                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[10px] font-mono text-slate-400 hover:text-slate-200"
+              >
+                ↺ Reset {editorialTargetPlatform.toUpperCase()} Defaults
+              </button>
             </div>
+
+            {/* Landing Section Visibility Quick Toggles (for Web) */}
+            {editorialTargetPlatform === 'web' && editorialSections?.web && (
+              <div className="flex flex-wrap items-center gap-2 bg-slate-950/60 border border-slate-900 rounded-xl px-3.5 py-2.5 text-[10px] font-mono">
+                <span className="text-slate-400 font-bold uppercase mr-1">Landing Sections:</span>
+                {editorialSections.web.map((sec) => (
+                  <button
+                    key={sec.id}
+                    type="button"
+                    onClick={() => toggleEditorialSectionVisibility('web', sec.id)}
+                    className={`px-2.5 py-1 rounded-lg border transition-all ${
+                      sec.visible
+                        ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
+                        : 'bg-slate-900 border-slate-800 text-slate-500 line-through'
+                    }`}
+                  >
+                    {sec.icon} {sec.name}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {/* Platform Editing Forms */}
             {editorialTargetPlatform === 'web' && (
@@ -981,6 +1967,17 @@ export const AdminPanel: React.FC = () => {
 
                 <button
                   type="button"
+                  onClick={handleRestoreCustomerDatabase}
+                  disabled={isRestoringDb}
+                  className="flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-amber-600 to-orange-600 hover:from-amber-500 hover:to-orange-500 text-white font-mono font-bold text-xs rounded-xl shadow-lg shadow-amber-950/40 transition-all cursor-pointer disabled:opacity-50"
+                  title="Collect and unify every customer registered across all SafetyLink databases into this master list"
+                  data-testid="super-admin-restore-db-btn"
+                >
+                  <span>🗄️ {isRestoringDb ? 'Restoring DB...' : 'Restore Customer Database'}</span>
+                </button>
+
+                <button
+                  type="button"
                   onClick={handleDriveSync}
                   disabled={isSyncingDrive}
                   className="flex items-center gap-1.5 px-3.5 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white font-mono font-bold text-xs rounded-xl shadow-lg shadow-blue-950/40 transition-all cursor-pointer disabled:opacity-50"
@@ -1003,6 +2000,22 @@ export const AdminPanel: React.FC = () => {
                 </button>
               </div>
             </div>
+
+            {restoreSummary && (
+              <div className="p-3.5 rounded-2xl bg-amber-950/40 border border-amber-500/40 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                <span className="text-amber-300 font-bold">
+                  ✓ Customer Database Restored ({restoreSummary.restoredAt}): {restoreSummary.totalCount} total registered SafetyLink customers unified
+                  {restoreSummary.addedCount > 0 ? ` (+${restoreSummary.addedCount} recovered)` : ''}.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRestoreSummary(null)}
+                  className="text-slate-400 hover:text-white text-[11px] underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
 
             {/* Google Drive Sync Receipt Banner */}
             {driveSyncSuccessInfo && (
@@ -2004,52 +3017,44 @@ export const AdminPanel: React.FC = () => {
             </div>
 
             <div className="glass-panel p-5 md:p-6 space-y-4">
-              <div className="space-y-1">
-                <h3 className="text-sm font-bold text-slate-200">IoT Edge Telemetry Route Configuration</h3>
-                <p className="text-xs text-slate-500">
-                  Bind this instance to your specific remote rule chain. Panics will automatically push device telemetries.
-                </p>
-              </div>
-
-              <div className="flex flex-col md:flex-row gap-3">
-                <input
-                  type="text"
-                  placeholder="Paste IoT Device Access Token..."
-                  value={tbTokenInput}
-                  onChange={e => setTbTokenInput(e.target.value)}
-                  className="flex-1 bg-slate-950 border border-slate-800 rounded-2xl px-4 py-3 text-xs text-slate-100 font-mono focus:outline-none focus:border-amber-500"
-                />
-                
-                <div className="flex gap-2">
-                  <button
-                    onClick={() => {
-                      setThingsBoardToken(tbTokenInput);
-                      addAuditLog('SYSTEM', 'INFO', 'ThingsBoard token saved');
-                    }}
-                    className="px-5 py-3 bg-amber-600 hover:bg-amber-500 text-white text-xs font-mono font-bold rounded-2xl transition-colors shrink-0"
-                  >
-                    SAVE ROUTE
-                  </button>
-
-                  <button
-                    onClick={async () => {
-                      if (!tbTokenInput) return alert('Save a token first.');
-                      setTbTestStatus('sending');
-                      const ok = await sendTestEvent(tbTokenInput);
-                      setTbTestStatus(ok ? 'ok' : 'fail');
-                      setTimeout(() => setTbTestStatus('idle'), 3000);
-                    }}
-                    disabled={tbTestStatus === 'sending'}
-                    className={`px-4 py-3 border text-xs font-mono font-bold rounded-2xl transition-colors shrink-0 ${
-                      tbTestStatus === 'ok' ? 'bg-emerald-950/20 border-emerald-500/40 text-emerald-400' :
-                      tbTestStatus === 'fail' ? 'bg-red-950/20 border-red-500/40 text-red-400' :
-                      'border-slate-800 hover:bg-slate-850 text-slate-300'
-                    }`}
-                  >
-                    {tbTestStatus === 'sending' ? 'CONNECTING...' : tbTestStatus === 'ok' ? 'EVENT FIRED ✓' : tbTestStatus === 'fail' ? 'FAILED' : 'FIRE TEST EVENT'}
-                  </button>
+              <div className="flex items-start justify-between gap-3 flex-wrap">
+                <div className="space-y-1">
+                  <h3 className="text-sm font-bold text-slate-200">ThingsBoard Cloud HTTP Integration Bridge</h3>
+                  <p className="text-xs text-slate-500">
+                    Server-managed per-installation IoT telemetry (<span className="font-mono text-slate-300">{tbInstallDeviceId}</span>). Browser token storage is disabled for security.
+                  </p>
                 </div>
+                <span className={`px-2.5 py-1 rounded-full text-[10px] font-mono font-bold uppercase border ${
+                  tbStatus?.configured
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                }`}>
+                  {tbStatus?.configured ? 'BRIDGE ONLINE' : 'SECRET REQUIRED'}
+                </span>
               </div>
+
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-slate-950/70 border border-slate-800 rounded-2xl p-4">
+                <div className="text-xs font-mono text-slate-400 space-y-1">
+                  <div>Secret Key Var: <span className="text-emerald-300">THINGSBOARD_HTTP_INTEGRATION_KEY</span></div>
+                  <div>Endpoint Host: <span className="text-slate-200">{tbStatus?.host || 'thingsboard.cloud'}</span> · Identity: <span className="text-cyan-300">{tbInstallDeviceId}</span></div>
+                </div>
+                <button
+                  onClick={handleRunThingsBoardTest}
+                  disabled={tbTestStatus === 'sending'}
+                  className={`px-4 py-3 border text-xs font-mono font-bold rounded-2xl transition-colors shrink-0 ${
+                    tbTestStatus === 'ok' ? 'bg-emerald-950/30 border-emerald-500/40 text-emerald-400' :
+                    tbTestStatus === 'fail' ? 'bg-amber-950/30 border-amber-500/40 text-amber-300' :
+                    'border-slate-700 hover:bg-slate-800 text-slate-200'
+                  }`}
+                >
+                  {tbTestStatus === 'sending' ? 'VERIFYING...' : tbTestStatus === 'ok' ? 'LIVE EVENT DELIVERED ✓' : tbTestStatus === 'fail' ? 'DELIVERY FAILED' : 'TEST LIVE BRIDGE'}
+                </button>
+              </div>
+              {tbTestMessage && (
+                <p className={`text-[11px] font-mono ${tbTestStatus === 'ok' ? 'text-emerald-400' : 'text-amber-400'}`}>
+                  {tbTestMessage}
+                </p>
+              )}
             </div>
 
             {/* Custom Tools Builder */}
@@ -2184,6 +3189,11 @@ export const AdminPanel: React.FC = () => {
           <div className="space-y-6 animate-fadeIn text-left">
             <FleetMonitor />
           </div>
+        )}
+
+        {/* TAB 8: LAUNCH READINESS & LIVE MONITORING */}
+        {activeTab === 'LAUNCH' && (
+          <LaunchReadinessPanel />
         )}
       </main>
     </div>

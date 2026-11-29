@@ -1,24 +1,78 @@
 // @ts-nocheck
-import React, { useState, useRef } from 'react';
-import { ASSETS } from '../../utils/cloudinary';
-import { R2_MEDIA } from '../../utils/r2Assets';
+import React, { Suspense, lazy, useState, useRef, useEffect } from 'react';
+import { ASSETS, ACTION_VIDEOS, vid, vidPoster } from '../../utils/cloudinary';
+import { fetchR2Assets, R2_MEDIA } from '../../utils/r2Assets';
+import { SceneErrorBoundary } from '../three/SceneErrorBoundary';
 
+const CommandGlobe3DScene = lazy(() => import('../three/CommandGlobe3DScene'));
+const BleMeshVisualizer3DScene = lazy(() => import('../three/BleMeshVisualizer3DScene'));
+const TacticalCampus3DScene = lazy(() => import('../three/TacticalCampus3DScene'));
 
 import './Home.css';
 
 interface Props { onLogin: () => void; onRegisterUser: () => void; onRegisterOrg: () => void; navigate?: (p: string) => void; }
+
+const INITIAL_PLATFORM_GALLERY = [
+  { src: R2_MEDIA.platform.commandDeckDark, tag: 'CONTROL ROOM', title: 'Live Organization Command Deck' },
+  { src: R2_MEDIA.platform.mobileTelemetry, tag: 'MOBILE APP', title: 'Android & PWA One-Tap SOS Telemetry' },
+  { src: R2_MEDIA.platform.signalMap, tag: 'GIS & RADAR', title: 'Live Incident & Signal Coverage Map' },
+  { src: R2_MEDIA.platform.dispatchControl, tag: 'DISPATCH OPS', title: 'ZeroLink Offline USSD + FCM Dispatch' },
+  { src: R2_MEDIA.architecture.responseOverview, tag: 'ARCHITECTURE', title: 'Multi-Channel Emergency Architecture' },
+  { src: R2_MEDIA.hardware.itagFinderProduct, tag: 'BLE HARDWARE', title: 'Pocket BLE iTAG Panic Keyfobs' },
+  { src: R2_MEDIA.usecases.estateCommunity, tag: 'ESTATES', title: 'Protected Residential Estates' },
+  { src: R2_MEDIA.usecases.tacticalSecurity, tag: 'ARMED RESPONSE', title: 'Tactical Patrol & Responder Routing' },
+];
 
 export function Platform({ onLogin, onRegisterUser, onRegisterOrg }: Props) {
   const [showVideoModal, setShowVideoModal] = useState(false);
   const [videoSrc, setVideoSrc] = useState('');
   const [activePanel, setActivePanel] = useState<number | null>(1);
   const [platformRotation, setPlatformRotation] = useState(0);
+  const [gallerySlides, setGallerySlides] = useState(INITIAL_PLATFORM_GALLERY);
+  const [galleryIdx, setGalleryIdx] = useState(0);
+  const [active3dTab, setActive3dTab] = useState<'globe' | 'ble' | 'campus'>('globe');
   const tourIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  React.useEffect(() => {
+  useEffect(() => {
     const timer = setInterval(() => setPlatformRotation(r => r + 1), 7000);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    let alive = true;
+    fetchR2Assets('Safetylink/')
+      .then((res) => {
+        if (!alive || !Array.isArray(res?.assets) || res.assets.length === 0) return;
+        const seen = new Set(INITIAL_PLATFORM_GALLERY.map((g) => decodeURIComponent(g.src.split('/').pop() || '').toLowerCase()));
+        const extras: { src: string; tag: string; title: string }[] = [];
+        for (const asset of res.assets) {
+          const key = String(asset.key || '');
+          if (!/\.(png|jpe?g|webp)$/i.test(key)) continue;
+          const file = decodeURIComponent(key.split('/').pop() || '').toLowerCase();
+          if (!file || seen.has(file) || file.includes('paystack') || file.includes('download (2)')) continue;
+          if (!asset.streamUrl) continue;
+          seen.add(file);
+          extras.push({
+            src: asset.streamUrl,
+            tag: 'ECOSYSTEM GALLERY',
+            title: file.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 42) || 'SafetyLink Visual',
+          });
+        }
+        for (let i = extras.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [extras[i], extras[j]] = [extras[j], extras[i]];
+        }
+        if (extras.length > 0) setGallerySlides([...INITIAL_PLATFORM_GALLERY, ...extras]);
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  useEffect(() => {
+    if (gallerySlides.length <= 1) return;
+    const t = setInterval(() => setGalleryIdx((i) => (i + 1) % gallerySlides.length), 6000);
+    return () => clearInterval(t);
+  }, [gallerySlides.length]);
 
   const blueprintPool = [
     { src: R2_MEDIA.architecture.responseArchitecture, title: 'R2 BLUEPRINT: EMERGENCY RESPONSE ARCHITECTURE' },
@@ -45,7 +99,7 @@ export function Platform({ onLogin, onRegisterUser, onRegisterOrg }: Props) {
   const startTour = () => { stopTour(); let n = 1; tourIntervalRef.current = setInterval(() => { n = n >= 4 ? 1 : n + 1; setActivePanel(n); }, 3000); };
 
   return (
-    <div style={{ background:'transparent', color:'#f0f4f8', fontFamily:"'Inter',system-ui,sans-serif", minHeight:'100vh' }}>
+    <div style={{ background:'#070a0f', color:'#f0f4f8', fontFamily:"'Inter',system-ui,sans-serif", minHeight:'100vh' }}>
 
       {showVideoModal && (
         <div style={{ position:'fixed', inset:0, background:'rgba(0,0,0,.92)', zIndex:999999, display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center' }}>
@@ -54,16 +108,110 @@ export function Platform({ onLogin, onRegisterUser, onRegisterOrg }: Props) {
         </div>
       )}
 
-      {/* ── HEADER ── */}
-      <section style={{ padding:'80px 40px 60px', background:'rgba(7,10,15,0.25)', backdropFilter:'blur(8px)', borderBottom:'1px solid rgba(255,255,255,.07)' }}>
+      {/* ── HEADER WITH LIVE VISUAL ACTION VIDEO & UNIVERSAL SAFETYLINK LOGO ── */}
+      <section style={{ position:'relative', padding:'80px 40px 64px', background:'linear-gradient(135deg, #070a0f 0%, #0f172a 100%)', borderBottom:'1px solid rgba(255,255,255,.07)', overflow:'hidden' }}>
+        <video
+          src={vid(ACTION_VIDEOS.liveActionShowcase)}
+          poster={vidPoster(ACTION_VIDEOS.liveActionShowcase)}
+          autoPlay
+          muted
+          loop
+          playsInline
+          preload="metadata"
+          style={{ position:'absolute', inset:0, width:'100%', height:'100%', objectFit:'cover', opacity:0.32, pointerEvents:'none' }}
+        />
+        <div style={{ position:'absolute', inset:0, background:'linear-gradient(105deg, rgba(7,10,15,0.94) 0%, rgba(7,10,15,0.75) 55%, rgba(7,10,15,0.45) 100%)', pointerEvents:'none' }} />
+        <div style={{ position:'relative', zIndex:1, maxWidth:'1160px', margin:'0 auto', display:'grid', gridTemplateColumns:'repeat(auto-fit, minmax(300px, 1fr))', gap:'36px', alignItems:'center' }}>
+          <div>
+            <div style={{ display:'flex', alignItems:'center', gap:'12px', marginBottom:'18px' }}>
+              <img src={ASSETS.logo} alt="SafetyLink Logo" style={{ height:'38px', width:'auto', objectFit:'contain' }} />
+              <span style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:'11px', letterSpacing:'.18em', color:'#10b981', fontWeight:700 }}>HOW IT WORKS · LIVE ENGINE</span>
+            </div>
+            <h1 style={{ fontSize:'clamp(36px,6vw,64px)', fontWeight:900, letterSpacing:'-.04em', lineHeight:.94, marginBottom:'20px' }}>
+              11-Layer Autonomous<br/><span style={{ color:'#10b981', fontStyle:'italic' }}>Emergency Ecosystem.</span>
+            </h1>
+            <p style={{ fontSize:'15px', color:'#cbd5e1', maxWidth:'560px', lineHeight:1.7 }}>
+              Offline, on purpose. SafetyLink is engineered to survive load-shedding, zero-data scenarios, and network failures — combining BLE hardware, AI voice dispatch, and multi-tenant command dashboards into a single POPIA-compliant infrastructure.
+            </p>
+          </div>
+
+          {/* Relocated R2 Visual Showcase Frame (lives on Solutions/Platform instead of the main Home Hero) */}
+          {(() => {
+            const slide = gallerySlides[galleryIdx % gallerySlides.length] || INITIAL_PLATFORM_GALLERY[0];
+            return (
+              <div style={{ position:'relative', borderRadius:'18px', overflow:'hidden', border:'1px solid rgba(16,185,129,0.35)', background:'#020617', boxShadow:'0 24px 60px rgba(0,0,0,0.55)', aspectRatio:'4 / 3' }}>
+                <img
+                  key={slide.src}
+                  src={slide.src}
+                  alt={slide.title}
+                  onError={() => setGalleryIdx((i) => (i + 1) % gallerySlides.length)}
+                  style={{ width:'100%', height:'100%', objectFit:'cover', display:'block' }}
+                />
+                <div style={{ position:'absolute', inset:0, background:'linear-gradient(to top, rgba(2,6,23,0.92) 0%, rgba(2,6,23,0.18) 55%, transparent 100%)', pointerEvents:'none' }} />
+                <div style={{ position:'absolute', top:'12px', left:'12px', display:'inline-flex', alignItems:'center', gap:'6px', padding:'5px 10px', borderRadius:'8px', background:'rgba(2,6,23,0.8)', border:'1px solid rgba(16,185,129,0.35)' }}>
+                  <img src={ASSETS.logo} alt="SafetyLink" style={{ height:'14px', width:'auto' }} />
+                  <span style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:'10px', fontWeight:700, color:'#6ee7b7', letterSpacing:'.08em' }}>{slide.tag}</span>
+                </div>
+                <div style={{ position:'absolute', bottom:'12px', left:'14px', right:'14px', color:'#ffffff', fontSize:'13px', fontWeight:800, whiteSpace:'nowrap', overflow:'hidden', textOverflow:'ellipsis' }}>
+                  {slide.title}
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+      </section>
+
+      {/* ── INTERACTIVE 3D ECOSYSTEM COMMAND & MESH SIMULATOR ── */}
+      <section style={{ padding:'64px 40px', background:'#050b16', borderBottom:'1px solid rgba(255,255,255,.07)' }}>
         <div style={{ maxWidth:'1160px', margin:'0 auto' }}>
-          <div style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:'10px', letterSpacing:'.18em', color:'#e8321e', marginBottom:'16px' }}>// HOW IT WORKS</div>
-          <h1 style={{ fontSize:'clamp(36px,6vw,72px)', fontWeight:900, letterSpacing:'-.04em', lineHeight:.92, marginBottom:'20px' }}>
-            11-Layer Autonomous<br/><span style={{ color:'#e8321e', fontStyle:'italic' }}>Emergency Ecosystem.</span>
-          </h1>
-          <p style={{ fontSize:'15px', color:'#8892a4', maxWidth:'560px', lineHeight:1.7 }}>
-            Offline, on purpose. SafetyLink is engineered to survive load-shedding, zero-data scenarios, and network failures — combining BLE hardware, AI voice dispatch, and multi-tenant command dashboards into a single POPIA-compliant infrastructure.
-          </p>
+          <div style={{ display:'flex', flexWrap:'wrap', alignItems:'flex-end', justifyContent:'space-between', gap:'16px', marginBottom:'24px' }}>
+            <div>
+              <div style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:'10px', letterSpacing:'.18em', color:'#10b981', marginBottom:'8px' }}>// LIVE 3D ARCHITECTURE SUITE</div>
+              <h2 style={{ fontSize:'clamp(24px,4vw,42px)', fontWeight:900, marginBottom:'6px' }}>Explore SafetyLink in Interactive 3D.</h2>
+              <p style={{ fontSize:'13px', color:'#94a3b8', maxWidth:'620px', lineHeight:1.6 }}>
+                Spin the Global Command Mesh Globe, test how ZeroLink reroutes BLE panic packets during a cellular blackout, or inspect a floor-by-floor 3D Tactical Campus Twin.
+              </p>
+            </div>
+            <div style={{ display:'flex', gap:'8px', flexWrap:'wrap' }}>
+              {[
+                { id: 'globe', label: '3D Operations Globe' },
+                { id: 'ble', label: '3D BLE Offline Mesh' },
+                { id: 'campus', label: '3D Tactical Campus' },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActive3dTab(tab.id as 'globe' | 'ble' | 'campus')}
+                  style={{
+                    padding:'9px 14px',
+                    borderRadius:'10px',
+                    fontFamily:"'JetBrains Mono',monospace",
+                    fontSize:'11px',
+                    fontWeight:700,
+                    cursor:'pointer',
+                    background: active3dTab === tab.id ? '#059669' : 'rgba(15,23,42,0.9)',
+                    color: active3dTab === tab.id ? '#ffffff' : '#94a3b8',
+                    border: active3dTab === tab.id ? '1px solid #34d399' : '1px solid rgba(148,163,184,0.25)',
+                  }}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <SceneErrorBoundary title="3D Platform Architecture Suite" heightClass="h-[520px]">
+            <Suspense
+              fallback={
+                <div style={{ height:'520px', borderRadius:'16px', background:'#040914', border:'1px solid rgba(255,255,255,.08)', display:'flex', alignItems:'center', justifyContent:'center', fontFamily:"'JetBrains Mono',monospace", fontSize:'12px', color:'#34d399' }}>
+                  Loading 3D Interactive Scene...
+                </div>
+              }
+            >
+              {active3dTab === 'globe' && <CommandGlobe3DScene heightClass="h-[520px]" />}
+              {active3dTab === 'ble' && <BleMeshVisualizer3DScene heightClass="h-[520px]" />}
+              {active3dTab === 'campus' && <TacticalCampus3DScene heightClass="h-[520px]" />}
+            </Suspense>
+          </SceneErrorBoundary>
         </div>
       </section>
 
@@ -150,7 +298,7 @@ export function Platform({ onLogin, onRegisterUser, onRegisterOrg }: Props) {
                   alt={activeBlueprint.title} 
                   onError={(e) => {
                     e.currentTarget.onerror = null;
-                    e.currentTarget.src = '/Screenshot_20260820_201927_com.aistudio.safetylink.vqnztp.jpg';
+                    e.currentTarget.src = '/Polish_20260907_043403519.jpg';
                   }}
                   style={{ width: '100%', height: 'auto', display: 'block', background: '#020617', transition: 'all 0.6s ease' }} 
                 />
@@ -164,7 +312,7 @@ export function Platform({ onLogin, onRegisterUser, onRegisterOrg }: Props) {
                   alt={activeTelemetry.title} 
                   onError={(e) => {
                     e.currentTarget.onerror = null;
-                    e.currentTarget.src = '/Screenshot_20260820_202202_com.aistudio.safetylink.vqnztp.jpg';
+                    e.currentTarget.src = '/Polish_20260907_043403519.jpg';
                   }}
                   style={{ width: '100%', height: 'auto', display: 'block', background: '#020617', transition: 'all 0.6s ease' }} 
                 />
@@ -201,6 +349,47 @@ export function Platform({ onLogin, onRegisterUser, onRegisterOrg }: Props) {
         </div>
       </section>
 
+      {/* ── LIVE FIELD ACTION VIDEO REELS ── */}
+      <section style={{ padding:'72px 40px', background:'#0b1325', borderBottom:'1px solid rgba(255,255,255,.07)' }}>
+        <div style={{ maxWidth:'1160px', margin:'0 auto' }}>
+          <div style={{ display:'flex', alignItems:'center', justifyContent:'space-between', flexWrap:'wrap', gap:'12px', marginBottom:'32px' }}>
+            <div>
+              <div style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:'10px', letterSpacing:'.18em', color:'#10b981', marginBottom:'10px', fontWeight:700 }}>LIVE FIELD DEMONSTRATIONS</div>
+              <h2 style={{ fontSize:'clamp(24px,4vw,42px)', fontWeight:900, margin:0 }}>Watch the Platform Respond.</h2>
+            </div>
+            <img src={ASSETS.logo} alt="SafetyLink Logo" style={{ height:'34px', width:'auto', objectFit:'contain' }} />
+          </div>
+          <div style={{ display:'grid', gridTemplateColumns:'repeat(auto-fit, minmax(300px, 1fr))', gap:'20px' }}>
+            {[
+              { id: ACTION_VIDEOS.bleItagAction, tag: 'BLE KEYFOB', title: 'Pocket BLE iTAG Trigger', desc: 'Instant emergency activation from your pocket without unlocking your phone.' },
+              { id: ACTION_VIDEOS.droneDispatch, tag: 'AERIAL PURSUIT', title: 'Autonomous Drone Dispatch', desc: 'Live GPS pin guides aerial eyes-on-scene directly to active distress coordinates.' },
+              { id: ACTION_VIDEOS.neighbourhoodWatch, tag: 'COMMUNITY MESH', title: 'Neighbourhood Watch Sync', desc: 'Simultaneous responder routing across estate guards and community patrol vehicles.' },
+            ].map((item) => (
+              <div key={item.id} style={{ borderRadius:'16px', overflow:'hidden', background:'#0f172a', border:'1px solid rgba(255,255,255,0.1)' }}>
+                <div style={{ position:'relative', height:'205px', background:'#000' }}>
+                  <video
+                    src={vid(item.id)}
+                    poster={vidPoster(item.id)}
+                    controls
+                    preload="metadata"
+                    playsInline
+                    style={{ width:'100%', height:'100%', objectFit:'cover', display:'block' }}
+                  />
+                  <div style={{ pointerEvents:'none', position:'absolute', top:'10px', right:'10px', display:'flex', alignItems:'center', gap:'6px', padding:'4px 8px', borderRadius:'8px', background:'rgba(2,6,23,0.75)', border:'1px solid rgba(255,255,255,0.15)' }}>
+                    <img src={ASSETS.logo} alt="SafetyLink" style={{ height:'16px', width:'auto' }} />
+                    <span style={{ fontFamily:"'JetBrains Mono',monospace", fontSize:'9px', fontWeight:700, color:'#34d399' }}>{item.tag}</span>
+                  </div>
+                </div>
+                <div style={{ padding:'16px' }}>
+                  <div style={{ fontSize:'15px', fontWeight:800, color:'#fff' }}>{item.title}</div>
+                  <div style={{ fontSize:'12px', color:'#94a3b8', marginTop:'4px', lineHeight:1.5 }}>{item.desc}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
       {/* ── IoT INTEGRATION ── */}
       <section style={{ padding:'80px 40px', background:'rgba(13,17,23,0.3)', backdropFilter:'blur(8px)' }}>
         <div style={{ maxWidth:'1160px', margin:'0 auto', marginBottom: '60px' }}>
@@ -209,7 +398,7 @@ export function Platform({ onLogin, onRegisterUser, onRegisterOrg }: Props) {
             alt="SafetyLink Incident Heatmap" 
             onError={(e) => {
               e.currentTarget.onerror = null;
-              e.currentTarget.src = '/Screenshot_20260820_202202_com.aistudio.safetylink.vqnztp.jpg';
+              e.currentTarget.src = '/Polish_20260907_043403519.jpg';
             }}
             style={{ width: '100%', borderRadius: '16px', border: '1px solid rgba(255,255,255,0.1)' }} 
           />

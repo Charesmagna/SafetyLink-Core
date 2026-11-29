@@ -1,9 +1,8 @@
-import SituationalAwareness from './components/SituationalAwareness';
 import { FirstLaunchDisclaimer } from "./components/FirstLaunchDisclaimer";
 import { Capacitor } from '@capacitor/core';
 import { SplashScreen } from "@capacitor/splash-screen";
 import { App as CapacitorApp } from '@capacitor/app';
-import React, { useEffect, useState, lazy, Suspense } from 'react';
+import React, { useEffect, useRef, useState, lazy, Suspense } from 'react';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PanicButton } from './components/PanicButton';
 import { initFirebaseSync } from './services/FirebaseSyncService';
@@ -16,8 +15,8 @@ import { AuthScreen } from './components/AuthScreen';
 import { GlobalBackground } from "./components/GlobalBackground";
 import { SplashReveal } from "./components/SplashReveal";
 import { LandingPage } from './components/LandingPage';
+import { useEditorialStore } from './utils/editorialStore';
 import { DnsSetupGuide } from './components/DnsSetupGuide';
-import { ResponderDashboard } from './components/ResponderDashboard';
 import { TrialBanner } from './components/TrialBanner';
 import { SafetyLinkLogo } from './components/SafetyLinkLogo';
 import { LizzyPopup } from './components/LizzyPopup';
@@ -35,7 +34,11 @@ import { motion, AnimatePresence } from 'motion/react';
 import { ASSETS } from './utils/cloudinary';
 import { UpdateBanner } from './components/UpdateBanner';
 import { startProfileSync } from './services/ProfileSync';
+import { unlockWebAudioAndSpeech } from './utils/localKlevaResponder';
+import { useReleaseChannels } from './hooks/useReleaseChannels';
 
+const SituationalAwareness = lazy(() => import('./components/SituationalAwareness'));
+const ResponderDashboard = lazy(() => import('./components/ResponderDashboard').then(m => ({ default: m.ResponderDashboard })));
 const SuperDashboard = lazy(() => import('./components/SuperDashboard').then(m => ({ default: m.SuperDashboard })));
 const OrgWarRoom = lazy(() => import('./components/OrgWarRoom').then(m => ({ default: m.OrgWarRoom })));
 const BLEScanner = lazy(() => import('./components/BLEScanner').then(m => ({ default: m.BLEScanner })));
@@ -59,8 +62,29 @@ const SafetyWareStore = lazy(() => import('./components/SafetyWareStore'));
 const OpenPlatformHub = lazy(() => import('./components/OpenPlatformHub').then(m => ({ default: m.OpenPlatformHub })));
 const ClientDatabaseModule = lazy(() => import('./components/ClientDatabaseModule').then(m => ({ default: m.ClientDatabaseModule })));
 const LiveCameraFeed = lazy(() => import('./components/LiveCameraFeed').then(m => ({ default: m.LiveCameraFeed })));
+const SafetyFeed = lazy(() => import('./components/SafetyFeed').then(m => ({ default: m.SafetyFeed })));
+const SafetyIntelToolkit = lazy(() => import('./components/SafetyIntelToolkit').then(m => ({ default: m.SafetyIntelToolkit })));
+const SecurityPinHub = lazy(() => import('./components/SecurityPinHub').then(m => ({ default: m.SecurityPinHub })));
+import qmSafetyFeedImg from './assets/images/qm_safety_feed_1795940424429.jpg';
+import qmProfileImg from './assets/images/qm_profile_1795940424647.jpg';
+import qmContactsImg from './assets/images/qm_contacts_1795940425332.jpg';
+import qmDevicesImg from './assets/images/qm_devices_1795940427506.jpg';
+import qmSafetyCheckImg from './assets/images/qm_safety_check_1795940429811.jpg';
+import qmSecurityPinImg from './assets/images/qm_security_pin_1795940429178.jpg';
 import { getR2StreamUrl } from './utils/r2Assets';
+import {
+  findNearestDangerZone,
+  getSafetyTipsForZone,
+  haversineKm,
+  playHotspotAlertChime,
+  shouldPlayHotspotChime,
+} from './utils/safetyProximity';
+import { getLocalSapsHotspotsNear } from './utils/crimeHotspots';
 import { PrivacyNoticeModal } from './components/PrivacyNoticeModal';
+import { IncomingEmergencyRingModal } from './components/IncomingEmergencyRingModal';
+import { SLShieldLogo } from './components/SLShieldLogo';
+import { NativeDispatchService } from './services/NativeDispatchService';
+import { Camera as CameraIcon, Map as MapIcon, Settings as SettingsIcon } from 'lucide-react';
 
 const slide1 = getR2StreamUrl('Random platform background.png');
 const slide2 = getR2StreamUrl('Emergency_Response_Platform_Architecture_Overview.png');
@@ -69,10 +93,10 @@ const slLogoMain = getR2StreamUrl('Polish_20260914_220631067.png');
 const slLogoSet = getR2StreamUrl('IMG_20260914_223311.png');
 const newBg1 = getR2StreamUrl('Emergency_Mesh_Platform_Overview.png');
 const newLogo1 = getR2StreamUrl('IMG_20260914_223547.png');
-const klevaLogo = getR2StreamUrl('Polish_20260809_035827088.png');
+const klevaLogo = '/media/kleva_logo/IMG_20260703_235254.svg';
 const polishLogo = getR2StreamUrl('limx dynamics.jpg');
 
-type TabId = 'home' | 'deck' | 'cameras' | 'vault' | 'contacts' | 'ble' | 'map' | 'settings' | 'subsystems' | 'profile' | 'workspace' | 'intelligence' | 'store' | 'integrations' | 'clients' | 'media';
+type TabId = 'home' | 'deck' | 'safety' | 'safetycheck' | 'security' | 'cameras' | 'vault' | 'contacts' | 'ble' | 'map' | 'settings' | 'subsystems' | 'profile' | 'workspace' | 'intelligence' | 'store' | 'integrations' | 'clients' | 'media';
 
 const TrialLockOverlay = () => {
   const { logout } = useAppStore();
@@ -143,11 +167,13 @@ const TrialReminderModal = () => {
 };
 
 const App: React.FC = () => {
+  const releaseChannels = useReleaseChannels();
   // If we're on the web platform, we always want to show the landing page initially. Otherwise, skip straight to app logic.
   // Check if running in a desktop EXE (Electron) environment
   const isDesktopExe = typeof navigator !== 'undefined' && navigator.userAgent.indexOf('Electron') >= 0;
   // Only show landing page initially on actual web browsers
   const [showLanding, setShowLanding] = useState(() => !isDesktopExe && (Capacitor.getPlatform() === 'web' || typeof window !== 'undefined' && !Capacitor.isNativePlatform()));
+  const [klevaLogoFailed, setKlevaLogoFailed] = useState(false);
   useEffect(() => {
     const openPreview = () => {
       setAuthInitialView('LOGIN');
@@ -164,6 +190,114 @@ const App: React.FC = () => {
   const [mapsQuotaError, setMapsQuotaError] = useState<string | null>(null);
   const isLizzyOpen = useAppStore((s) => s.isLizzyOpen);
   const setIsLizzyOpen = useAppStore((s) => s.setIsLizzyOpen);
+  const postEmergencyPrompt = useAppStore((s) => s.postEmergencyPrompt);
+  const openLizzyCompanion = useAppStore((s) => s.openLizzyCompanion);
+  const dismissPostEmergencyPrompt = useAppStore((s) => s.dismissPostEmergencyPrompt);
+  const displaySettings = useAppStore((s) => s.displaySettings);
+  const setDisplaySettings = useAppStore((s) => s.setDisplaySettings);
+  const dangerZones = useAppStore((s) => s.dangerZones);
+  const setDangerZones = useAppStore((s) => s.setDangerZones);
+  const hotspotUserLocation = useAppStore((s) => s.userLocation);
+  const hotspotSosState = useAppStore((s) => s.activeSOSState);
+  const lastHotspotSyncRef = useRef<{ lat: number; lng: number; at: number } | null>(null);
+
+  // Auto-hydrate Crime Hotspot advisories (instant SAPS precinct baseline + background live Safety Feed sync)
+  useEffect(() => {
+    if (!displaySettings.dangerZoneAlerts) return;
+    if (!hotspotUserLocation || !Number.isFinite(hotspotUserLocation.lat) || !Number.isFinite(hotspotUserLocation.lng)) return;
+    if (hotspotUserLocation.lat === 0 && hotspotUserLocation.lng === 0) return;
+
+    const now = Date.now();
+    const prev = lastHotspotSyncRef.current;
+    const movedKm = prev ? haversineKm(prev.lat, prev.lng, hotspotUserLocation.lat, hotspotUserLocation.lng) : Infinity;
+    if (prev && now - prev.at < 10 * 60_000 && movedKm < 2) return;
+    lastHotspotSyncRef.current = { lat: hotspotUserLocation.lat, lng: hotspotUserLocation.lng, at: now };
+
+    // 1. Instant offline-capable SAPS precinct baseline
+    const localSaps = getLocalSapsHotspotsNear(hotspotUserLocation.lat, hotspotUserLocation.lng, 25);
+    if (localSaps.length > 0 && useAppStore.getState().dangerZones.length === 0) {
+      setDangerZones(localSaps.map(({ distanceKm: _d, insidePerimeter: _in, ...zone }) => zone));
+    }
+
+    // 2. Background live enrichment (live crime news spikes + community reports + weather hazards)
+    const customBase = (useAppStore.getState().customBackendUrl || '').trim().replace(/\/+$/, '');
+    const candidates = Capacitor.isNativePlatform()
+      ? [customBase || 'https://api.safetylink.online', 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev']
+      : ['', customBase || 'https://api.safetylink.online'];
+
+    let cancelled = false;
+    (async () => {
+      const qs = `lat=${encodeURIComponent(String(hotspotUserLocation.lat))}&lng=${encodeURIComponent(String(hotspotUserLocation.lng))}&radiusKm=25`;
+      for (const base of candidates) {
+        if (cancelled) return;
+        try {
+          const res = await fetch(`${base}/api/safety-feed/live?${qs}`);
+          const data = await res.json().catch(() => null);
+          if (res.ok && data && Array.isArray(data.advisories)) {
+            if (!cancelled) {
+              setDangerZones(data.advisories);
+            }
+            return;
+          }
+        } catch {}
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [hotspotUserLocation?.lat, hotspotUserLocation?.lng, displaySettings.dangerZoneAlerts, setDangerZones]);
+
+  // Optional gentle caution chime when entering a HIGH / CRITICAL crime hotspot (never during active SOS)
+  useEffect(() => {
+    if (!displaySettings.dangerZoneAlerts || displaySettings.hotspotAlertSound === false) return;
+    if (hotspotSosState !== 'IDLE') return;
+    const match = findNearestDangerZone(hotspotUserLocation, dangerZones, displaySettings.dangerZoneRadiusKm || 3);
+    if (!match) return;
+    if (match.zone.riskLevel !== 'CRITICAL' && match.zone.riskLevel !== 'HIGH') return;
+    if (shouldPlayHotspotChime(match.zone.id)) {
+      playHotspotAlertChime(match.zone.riskLevel === 'CRITICAL');
+    }
+  }, [
+    hotspotUserLocation?.lat,
+    hotspotUserLocation?.lng,
+    dangerZones,
+    displaySettings.dangerZoneAlerts,
+    displaySettings.dangerZoneRadiusKm,
+    displaySettings.hotspotAlertSound,
+    hotspotSosState,
+  ]);
+
+  // Unlock browser WebAudio + SpeechSynthesis on first touch/click so multi-minute AI check-in timers speak aloud automatically
+  useEffect(() => {
+    const unlock = () => unlockWebAudioAndSpeech();
+    window.addEventListener('pointerdown', unlock, { once: true, passive: true });
+    window.addEventListener('touchstart', unlock, { once: true, passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('touchstart', unlock);
+    };
+  }, []);
+
+  // Keep Theme (Light / Deep-Navy Dark / System Auto) and Auto Screen-Fit synced on resize & OS changes
+  useEffect(() => {
+    const syncViewportAndTheme = () => {
+      setDisplaySettings({});
+    };
+    syncViewportAndTheme();
+    window.addEventListener('resize', syncViewportAndTheme);
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const onScheme = () => {
+      if (useAppStore.getState().displaySettings.themeMode === 'system') {
+        useAppStore.getState().setDisplaySettings({});
+      }
+    };
+    mq?.addEventListener?.('change', onScheme);
+    return () => {
+      window.removeEventListener('resize', syncViewportAndTheme);
+      mq?.removeEventListener?.('change', onScheme);
+    };
+  }, [setDisplaySettings]);
 
   useEffect(() => {
     const onQuota = (ev: Event) => {
@@ -193,23 +327,53 @@ const App: React.FC = () => {
       return;
     }
 
+    if (status === 'DURESS_SILENT') {
+      useAppStore.setState({
+        panicCountdown: null,
+        activeSOSState: 'IDLE',
+      });
+      store.addAuditLog(
+        'SECURITY',
+        'SEVERE',
+        'Native Covert Duress Dispatched',
+        'Screen cleared silently while native EmergencyService executes covert dispatch.'
+      );
+      return;
+    }
+
     if (status === 'CANCELLED') {
-      useAppStore.setState({ panicCountdown: null, activeSOSState: 'IDLE' });
+      useAppStore.setState({
+        panicCountdown: null,
+        activeSOSState: 'IDLE',
+        postEmergencyPrompt: {
+          incidentId: info.incidentId || `DISARM-${Date.now().toString().slice(-5)}`,
+          summary: 'Native Emergency SOS was disarmed. Lizzy AI is ready to check in and confirm you are safe.',
+          timestamp: Date.now(),
+        },
+      });
       store.addToast('Emergency SOS disarmed cleanly.', 'info');
       return;
     }
 
     if (status === 'DISPATCHED' || status === 'PARTIAL_SUCCESS' || status === 'FAILED') {
-      // Schedule 10-minute post-panic Lizzy AI voice check-in on native dispatch too
-      if (status !== 'FAILED' && typeof window !== 'undefined') {
-        const existingTimer = (window as any).__SL_CHECKIN_TIMER__;
-        if (existingTimer) clearTimeout(existingTimer);
-        (window as any).__SL_CHECKIN_TIMER__ = setTimeout(() => {
-          const cur = useAppStore.getState();
-          if (cur.activeSOSState !== 'IDLE') {
-            cur.setShowLizzyPopup(true);
-          }
-        }, 10 * 60 * 1000);
+      // Schedule configurable post-panic Kleva AI voice welfare check-in on native dispatch too
+      if (status !== 'FAILED') {
+        store.scheduleAiCheckIn();
+        useAppStore.setState({
+          postEmergencyPrompt: {
+            incidentId: info.incidentId || `INC-${Date.now().toString().slice(-5)}`,
+            summary: `Emergency alert (${status}) dispatched. Kleva AI is checking in hands-free.`,
+            timestamp: Date.now(),
+          },
+        });
+        if (store.dispatchSettings.aiCheckInEnabled !== false) {
+          window.setTimeout(() => {
+            const latest = useAppStore.getState();
+            if (!latest.showLizzyPopup) {
+              latest.setShowLizzyPopup(true);
+            }
+          }, 2500);
+        }
       }
       const coords = store.userLocation || { lat: 0, lng: 0 };
       const incidentId = info.incidentId || `INC-${Date.now()}`;
@@ -291,6 +455,8 @@ const App: React.FC = () => {
     decoyActive,
     isFloatingWidgetDeployed,
     setFloatingWidgetDeployed,
+    showKlevaFloatingIcon,
+    setShowKlevaFloatingIcon,
     demoMode,
     localOfflineQueue,
     syncOfflineQueue,
@@ -306,12 +472,14 @@ const App: React.FC = () => {
 
   useEffect(() => {
     checkAppUpdates();
+    useEditorialStore.getState().fetchRemoteState();
     const updateInterval = setInterval(() => {
       checkAppUpdates();
     }, 15 * 60 * 1000);
 
     const handleFocus = () => {
       checkAppUpdates();
+      useEditorialStore.getState().fetchRemoteState();
     };
     window.addEventListener('focus', handleFocus);
 
@@ -528,10 +696,84 @@ const App: React.FC = () => {
     };
     setupSurvivalListener();
 
-    // FCM Push Notification Setup
+    // Helper to register FCM device token with SafetyLink Worker & native PushRegistrar
+    const syncFcmTokenToServer = async (fcmToken: string) => {
+      if (!fcmToken) return;
+      try {
+        localStorage.setItem('sl_fcm_token', fcmToken);
+      } catch {}
+      const state = useAppStore.getState();
+      const user = state.currentUser;
+      const phone = user?.phone?.trim();
+      if (user?.id) {
+        state.updateUserProfile(user.id, { fcmToken } as any);
+      }
+      // Always cache FCM token so ProfileSync immediately pushes it once the user signs in
+      try {
+        if (fcmToken && fcmToken.length > 20) {
+          localStorage.setItem('sl_fcm_token', fcmToken);
+        }
+      } catch {}
+      if (!phone) return;
+      const profileToken = (() => {
+        try { return localStorage.getItem('sl_profile_token') || state.token || ''; } catch { return state.token || ''; }
+      })();
+      try {
+        const bridge = (Capacitor.Plugins as any).SafetyLinkEmergency;
+        if (bridge?.savePushIdentity) {
+          await bridge.savePushIdentity({ phone, profileToken }).catch(() => {});
+        }
+      } catch {}
+      const targets = Array.from(new Set([
+        (state.customBackendUrl || '').replace(/\/+$/, ''),
+        'https://api.safetylink.online',
+        'https://safetylink-api.tshilidzi-mukwevho54.workers.dev',
+      ].filter(Boolean)));
+      for (const apiBase of targets) {
+        try {
+          const r = await fetch(`${apiBase}/api/device/token`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(profileToken ? { 'X-Profile-Token': profileToken } : {}),
+            },
+            body: JSON.stringify({ phone, token: fcmToken }),
+          });
+          if (r.ok) break;
+        } catch {
+          // try next backend
+        }
+      }
+    };
+
+    const checkPendingNativeRing = async () => {
+      try {
+        if (!Capacitor.isNativePlatform()) return;
+        const bridge = (Capacitor.Plugins as any).SafetyLinkEmergency;
+        if (!bridge?.consumePendingFcmRing) return;
+        const res = await bridge.consumePendingFcmRing();
+        if (res?.hasPending && res.payloadJson) {
+          const data = JSON.parse(res.payloadJson);
+          const latNum = data.lat !== undefined ? Number(data.lat) : undefined;
+          const lngNum = data.lng !== undefined ? Number(data.lng) : undefined;
+          useAppStore.getState().triggerIncomingEmergencyRing({
+            id: data.incidentId || `FCM-WAKE-${Date.now()}`,
+            callerName: data.callerName || data.title || 'SafetyLink Emergency Alert',
+            callerNumber: data.callerNumber || '',
+            location: data.location || data.body || 'Emergency distress alert received',
+            lat: Number.isFinite(latNum) ? latNum : undefined,
+            lng: Number.isFinite(lngNum) ? lngNum : undefined,
+            source: data.source || 'FCM_LOUD_ALARM',
+          });
+        }
+      } catch {}
+    };
+
+    // FCM Push Notification Setup (Android Loud Contact Ringing)
     const registerPush = async () => {
       try {
         if (Capacitor.isNativePlatform()) {
+          void checkPendingNativeRing();
           let permStatus = await PushNotifications.checkPermissions();
           if (permStatus.receive === 'prompt') {
             permStatus = await PushNotifications.requestPermissions();
@@ -539,13 +781,40 @@ const App: React.FC = () => {
           if (permStatus.receive === 'granted') {
             await PushNotifications.register();
             PushNotifications.addListener('registration', (token) => {
-              console.log('FCM Token:', token.value);
-              if (currentUser) {
-                useAppStore.getState().updateUserProfile(currentUser.id, { fcmToken: token.value } as any);
-              }
+              console.log('FCM Token registered');
+              syncFcmTokenToServer(token.value);
             });
             PushNotifications.addListener('registrationError', (error) => {
               console.error('FCM Registration error: ', error.error);
+            });
+            PushNotifications.addListener('pushNotificationReceived', (notification) => {
+              const data: any = notification.data || {};
+              const latNum = data.lat !== undefined ? Number(data.lat) : undefined;
+              const lngNum = data.lng !== undefined ? Number(data.lng) : undefined;
+              useAppStore.getState().triggerIncomingEmergencyRing({
+                id: data.incidentId || notification.id || `FCM-${Date.now()}`,
+                callerName: data.callerName || notification.title || 'SafetyLink Emergency Alert',
+                callerNumber: data.callerNumber || '',
+                location: data.location || notification.body || 'Emergency distress alert received',
+                lat: Number.isFinite(latNum) ? latNum : undefined,
+                lng: Number.isFinite(lngNum) ? lngNum : undefined,
+                source: data.triggerSource || 'FCM_LOUD_ALARM',
+              });
+            });
+            PushNotifications.addListener('pushNotificationActionPerformed', (action) => {
+              const notification = action.notification;
+              const data: any = notification?.data || {};
+              const latNum = data.lat !== undefined ? Number(data.lat) : undefined;
+              const lngNum = data.lng !== undefined ? Number(data.lng) : undefined;
+              useAppStore.getState().triggerIncomingEmergencyRing({
+                id: data.incidentId || notification?.id || `FCM-TAP-${Date.now()}`,
+                callerName: data.callerName || notification?.title || 'SafetyLink Emergency Alert',
+                callerNumber: data.callerNumber || '',
+                location: data.location || notification?.body || 'Emergency distress alert received',
+                lat: Number.isFinite(latNum) ? latNum : undefined,
+                lng: Number.isFinite(lngNum) ? lngNum : undefined,
+                source: data.triggerSource || 'FCM_LOUD_ALARM',
+              });
             });
           }
         }
@@ -553,6 +822,12 @@ const App: React.FC = () => {
         console.warn('FCM Registration skipped (not native or error):', e);
       }
     };
+    const handleVisibilityResume = () => {
+      if (document.visibilityState === 'visible') {
+        void checkPendingNativeRing();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityResume);
     registerPush();
 
     geoService.startTracking();
@@ -567,10 +842,53 @@ const App: React.FC = () => {
     window.addEventListener('wearable-panic-trigger', handleCustomWearableEvent);
 
     return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityResume);
       geoService.stopTracking();
       window.removeEventListener('wearable-panic-trigger', handleCustomWearableEvent);
     };
   }, []);
+
+  // Re-sync cached FCM token whenever the user logs in or updates their phone number
+  useEffect(() => {
+    const phone = currentUser?.phone?.trim();
+    if (!currentUser?.id || !phone) return;
+    let cachedToken = (currentUser as any).fcmToken || '';
+    if (!cachedToken) {
+      try { cachedToken = localStorage.getItem('sl_fcm_token') || ''; } catch {}
+    }
+    const state = useAppStore.getState();
+    const profileToken = (() => {
+      try { return localStorage.getItem('sl_profile_token') || state.token || ''; } catch { return state.token || ''; }
+    })();
+    if (Capacitor.isNativePlatform()) {
+      const bridge = (Capacitor.Plugins as any).SafetyLinkEmergency;
+      if (bridge?.savePushIdentity) {
+        bridge.savePushIdentity({ phone, ...(profileToken ? { profileToken } : {}) }).catch(() => {});
+      }
+    }
+    if (!cachedToken) return;
+    const primaryBase = (state.customBackendUrl || 'https://api.safetylink.online').replace(/\/+$/, '');
+    const endpoints = [primaryBase];
+    if (primaryBase !== 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev') {
+      endpoints.push('https://safetylink-api.tshilidzi-mukwevho54.workers.dev');
+    }
+    for (const apiBase of endpoints) {
+      fetch(`${apiBase}/api/device/token`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(profileToken ? { 'X-Profile-Token': profileToken } : {}),
+        },
+        body: JSON.stringify({ phone, token: cachedToken, platform: Capacitor.getPlatform() || 'android' }),
+      }).catch(() => {});
+    }
+  }, [currentUser?.id, currentUser?.phone]);
+
+  // Keep native Android lock-screen PanicCountdownActivity synced with Safe PIN & Duress PIN
+  useEffect(() => {
+    const state = useAppStore.getState();
+    NativeDispatchService.syncSecurityPinsToNative(state.userPin || '', state.duressPin || '').catch(() => {});
+  }, [currentUser?.id]);
 
 
 
@@ -662,8 +980,12 @@ const App: React.FC = () => {
 
 
 
+    const nearestDanger = displaySettings.dangerZoneAlerts
+      ? findNearestDangerZone(userLocation, dangerZones, displaySettings.dangerZoneRadiusKm || 3)
+      : null;
+
     return (
-      <div className="flex-1 flex flex-col min-h-0 overflow-hidden relative">
+      <div className="sl-app-shell sl-viewport-fit flex-1 flex flex-col min-h-[100dvh] w-full overflow-x-hidden relative bg-transparent text-slate-900 dark:text-slate-100 transition-colors">
 
       
       {showExitConfirm && (
@@ -703,22 +1025,26 @@ const App: React.FC = () => {
 
       {/* Top Banner Alert during SOS Distress Broadcast */}
       {activeSOSState !== 'IDLE' ? (
-        <div className="w-full bg-red-600 text-slate-100 font-mono text-xs font-bold text-center py-2 px-4 tracking-wider uppercase animate-pulse border-b border-red-500/50 flex items-center justify-center gap-2 relative z-50">
+        <div className="w-full sl-safe-top bg-red-600 text-white font-mono text-xs font-bold text-center py-2 px-4 tracking-wider uppercase border-b border-red-500/50 flex items-center justify-center gap-2 relative z-50">
           <span>{t('status.emergency')}</span>
         </div>
       ) : (
-        <div className="w-full bg-slate-900 border-b border-slate-800/60 text-slate-400 font-mono text-[10px] py-1 px-4 text-center tracking-wider uppercase flex items-center justify-center gap-2">
-          <span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse" />
+        <div className={`w-full sl-safe-top border-b font-mono text-[10px] py-1 px-4 text-center tracking-wider uppercase flex items-center justify-center gap-2 ${
+          globalTheme === 'light'
+            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+            : 'bg-[#0b172e] border-slate-800/60 text-slate-400'
+        }`}>
+          <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
           <span>{t('status.secure')}</span>
         </div>
       )}
 
-      {/* Header bar */}
+      {/* Header bar — frosted glass */}
       <header className={`${
         globalTheme === 'light'
-          ? 'bg-white/95 border-slate-200 text-slate-900 shadow-sm'
-          : 'bg-slate-900/60 border-slate-900 text-slate-100'
-      } backdrop-blur-md border-b py-2.5 sm:py-3 px-3 sm:px-5 flex justify-between items-center shadow-md relative z-30 transition-colors`}>
+          ? 'bg-white/72 border-white/70 text-slate-900 shadow-sm'
+          : 'bg-[#0d1b34]/68 border-white/10 text-slate-100'
+      } backdrop-blur-xl border-b py-2.5 sm:py-3 px-3 sm:px-5 flex justify-between items-center relative z-30 transition-colors`}>
         {/* Left Side: Hamburger trigger and Brand title */}
         <div className="flex items-center gap-3">
           {activeTab === 'home' ? (
@@ -758,7 +1084,7 @@ const App: React.FC = () => {
               <h1 className={`text-sm font-black tracking-wider uppercase font-mono leading-none flex items-center gap-1 ${
                 globalTheme === 'light' ? 'text-slate-900' : 'text-slate-100'
               }`}>
-                SafetyLink <span className="text-[8px] bg-red-500/10 text-red-400 border border-red-500/20 px-1 rounded font-normal leading-none">v2.0</span>
+                SafetyLink <span className="text-[8px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-1 rounded font-normal leading-none">v1.1</span>
               </h1>
               <p className={`text-[7px] font-mono uppercase tracking-widest mt-0.5 ${
                 globalTheme === 'light' ? 'text-slate-500' : 'text-slate-500'
@@ -822,25 +1148,24 @@ const App: React.FC = () => {
             {t(`tab.${activeTab}`)}
           </span>
 
-          {/* Quick Download APK / Hub Button */}
-          <a
-            href={
-              Capacitor.getPlatform() === 'android'
-                ? 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk'
-                : 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk'
-            }
-            target="_blank"
-            rel="noopener noreferrer"
-            className={`px-2 py-1.5 rounded-xl border text-[9px] font-mono font-bold uppercase tracking-wider transition-all flex items-center gap-1 shrink-0 ${
-              globalTheme === 'light'
-                ? 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700'
-                : 'bg-emerald-950/50 hover:bg-emerald-900/60 border-emerald-500/30 text-emerald-400'
-            }`}
-            title="Download SafetyLink Version 1 APK"
-          >
-            <span>⬇</span>
-            <span className="hidden sm:inline">Download</span>
-          </a>
+          {/* Quick Download APK Button — hidden inside native Android/iOS APK since user already installed it */}
+          {!Capacitor.isNativePlatform() && (
+            <a
+              href={releaseChannels.stable.apkUrl}
+              download={`SafetyLink-${releaseChannels.stable.version}.apk`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={`px-2 py-1.5 rounded-xl border text-[9px] font-mono font-bold uppercase tracking-wider transition-all flex items-center gap-1 shrink-0 ${
+                globalTheme === 'light'
+                  ? 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700'
+                  : 'bg-emerald-950/50 hover:bg-emerald-900/60 border-emerald-500/30 text-emerald-400'
+              }`}
+              title={`Download SafetyLink APK (${releaseChannels.stable.version})`}
+            >
+              <span>⬇</span>
+              <span className="hidden sm:inline">SafetyLink APK · {releaseChannels.stable.version}</span>
+            </a>
+          )}
 
           {/* Theme Toggle (Sun / Moon) */}
           <button
@@ -887,96 +1212,199 @@ const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Main Workspace content */}
-      <main className={`flex-1 min-h-0 pb-12 ${activeTab === 'home' ? 'overflow-hidden' : 'overflow-y-auto'}`}>
-        <div className={`${activeTab === 'cameras' ? 'max-w-6xl' : 'max-w-md'} mx-auto ${activeTab === 'home' ? 'h-full flex flex-col p-2' : 'p-4 space-y-5'}`}>
+      {/* Main Workspace content — auto-scrolls cleanly on compact/small phones so nothing ever crops */}
+      <main className="flex-1 min-h-0 overflow-y-auto sl-safe-bottom pb-16">
+        <div className={`${activeTab === 'cameras' || activeTab === 'safety' ? 'max-w-5xl' : 'max-w-md'} mx-auto ${activeTab === 'home' ? 'min-h-full flex flex-col px-3 py-2' : 'p-4 space-y-5'}`}>
           {/* Active Tab Screen Routing */}
           {activeTab === 'home' && (
-            <div className="flex flex-col items-center h-full animate-fadeIn text-center py-2 gap-2">
+            <div className="flex flex-col items-center min-h-full animate-fadeIn text-center py-1 gap-2.5">
+
+              {/* CRIME HOTSPOT & PROXIMITY ADVISORY BANNER */}
+              {nearestDanger && (() => {
+                const isCrit = nearestDanger.zone.riskLevel === 'CRITICAL';
+                const topTip = getSafetyTipsForZone(nearestDanger.zone)[0];
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('safety')}
+                    className={`w-full min-h-[56px] rounded-2xl border px-3.5 py-3 flex items-center justify-between gap-3 text-left transition-colors ${
+                      isCrit
+                        ? 'border-red-300 dark:border-red-500/45 bg-red-50 dark:bg-red-950/40 hover:bg-red-100/80 dark:hover:bg-red-950/60'
+                        : 'border-amber-300 dark:border-amber-500/45 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100/80 dark:hover:bg-amber-950/60'
+                    }`}
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div
+                        className={`text-xs font-bold truncate ${
+                          isCrit ? 'text-red-700 dark:text-red-300' : 'text-amber-800 dark:text-amber-300'
+                        }`}
+                      >
+                        {nearestDanger.insidePerimeter
+                          ? isCrit
+                            ? 'Crime Hotspot Alert: '
+                            : 'High-Risk Area: '
+                          : 'Crime Hotspot Nearby: '}
+                        {nearestDanger.zone.name}
+                      </div>
+                      <div className="text-[11px] text-slate-700 dark:text-slate-200 truncate">
+                        {topTip}
+                      </div>
+                      <div
+                        className={`text-[10px] truncate tabular-nums ${
+                          isCrit ? 'text-red-600/90 dark:text-red-400/90' : 'text-amber-700 dark:text-amber-400/90'
+                        }`}
+                      >
+                        {nearestDanger.insidePerimeter
+                          ? 'Inside hotspot perimeter'
+                          : `${nearestDanger.distanceKm.toFixed(1)} km away`}{' '}
+                        · Tap for Safety Feed &amp; live alerts
+                      </div>
+                    </div>
+                    <span
+                      className={`text-xs font-bold shrink-0 whitespace-nowrap ${
+                        isCrit ? 'text-red-700 dark:text-red-300' : 'text-amber-800 dark:text-amber-300'
+                      }`}
+                    >
+                      View →
+                    </span>
+                  </button>
+                );
+              })()}
 
               {/* OFFLINE QUEUE INDICATOR */}
               {localOfflineQueue && localOfflineQueue.length > 0 && (
-                <div className="w-full bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5 flex items-center justify-between mb-1 mt-1">
+                <div className="w-full bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5 flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <span className="text-lg">📡</span>
                     <div className="text-left">
-                      <p className="text-[10px] font-bold text-amber-400">OFFLINE SYNC PENDING</p>
-                      <p className="text-[8.5px] text-amber-500/70">{localOfflineQueue.length} {localOfflineQueue.length === 1 ? 'event' : 'events'} waiting for network.</p>
+                      <p className="text-[10px] font-bold text-amber-600 dark:text-amber-400">OFFLINE SYNC PENDING</p>
+                      <p className="text-[8.5px] text-amber-700 dark:text-amber-500/80">{localOfflineQueue.length} {localOfflineQueue.length === 1 ? 'event' : 'events'} waiting for network.</p>
                     </div>
                   </div>
                   <div className="flex items-center gap-1">
-                    <button onClick={() => syncOfflineQueue()} className="text-[8px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30 px-2 py-1.5 rounded-lg hover:bg-amber-500/30 transition-colors">
+                    <button onClick={() => syncOfflineQueue()} className="text-[8px] font-bold bg-amber-500/20 text-amber-700 dark:text-amber-400 border border-amber-500/30 px-2 py-1.5 rounded-lg hover:bg-amber-500/30 transition-colors">
                       RETRY
                     </button>
-                    <button onClick={() => useAppStore.setState({ localOfflineQueue: [] })} className="text-[8px] font-bold bg-slate-800 text-slate-400 border border-slate-700 px-2 py-1.5 rounded-lg hover:bg-slate-700 transition-colors">
+                    <button onClick={() => useAppStore.setState({ localOfflineQueue: [] })} className="text-[8px] font-bold bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-400 border border-slate-300 dark:border-slate-700 px-2 py-1.5 rounded-lg hover:bg-slate-300 dark:hover:bg-slate-700 transition-colors">
                       CLEAR
                     </button>
                   </div>
                 </div>
               )}
 
-              {/* MIDDLE: SOS Button fills remaining space */}
-              <div className="flex-1 w-full flex items-center justify-center">
+              {/* MIDDLE: SOS Button fills remaining space (shifts lower when One-Handed Reach is enabled) */}
+              <div className={`flex-1 w-full flex flex-col items-center ${displaySettings.oneHandedReach ? 'justify-end pb-3 pt-4' : 'justify-center py-2'}`}>
                 <PanicButton />
               </div>
 
-              {/* BOTTOM: iTAG status + reassurance */}
+              {/* BOTTOM: iTAG status + reassurance + Swipeable Single-Line Quick Menu (Frosted Glass) */}
               <div className="shrink-0 w-full space-y-2 pb-1">
                 {bleDevices.length > 0 && (
-                  <div className="w-full bg-slate-900/50 border border-slate-800 rounded-2xl px-3 py-2 flex items-center gap-2 flex-wrap">
+                  <div className="w-full sl-glass-card rounded-2xl px-3 py-2 flex items-center gap-2 flex-wrap">
                     {bleDevices.slice(0, 2).map((d: any) => (
                       <div key={d.macAddress} className="flex items-center gap-2 flex-1 min-w-0">
-                        <div className={`w-2 h-2 rounded-full shrink-0 ${d.connectionState === 'CONNECTED' ? 'bg-emerald-400 animate-pulse' : d.connectionState === 'CONNECTING' ? 'bg-amber-400 animate-pulse' : 'bg-slate-600'}`} />
-                        <span className="text-[9px] font-mono text-slate-400 truncate">{d.friendlyName}</span>
-                        <span className="text-[8px] font-mono text-slate-600 shrink-0">{d.rssi}dBm</span>
+                        <div className={`w-2 h-2 rounded-full shrink-0 ${d.connectionState === 'CONNECTED' ? 'bg-emerald-500 shadow-[0_0_8px_#10b981]' : d.connectionState === 'CONNECTING' ? 'bg-amber-500' : 'bg-slate-400'}`} />
+                        <span className="text-[10px] font-mono text-slate-800 dark:text-slate-200 truncate">{d.friendlyName}</span>
+                        <span className="text-[9px] font-mono text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">{d.rssi}dBm</span>
                         {d.connectionState === 'DISCONNECTED' && (
                           <button
                             onClick={() => useAppStore.getState().connectBleDevice(d.macAddress)}
-                            className="text-[7px] font-bold text-blue-400 border border-blue-500/20 px-1.5 py-0.5 rounded-lg hover:bg-blue-500/10 transition-all shrink-0"
+                            className="text-[9px] font-bold text-blue-600 dark:text-blue-400 border border-blue-500/25 px-2 py-0.5 rounded-lg hover:bg-blue-500/10 transition-all shrink-0"
                           >
-                            RECONNECT
+                            Reconnect
                           </button>
                         )}
                       </div>
                     ))}
                   </div>
                 )}
-                <div className="w-full bg-slate-900/40 border border-slate-900 rounded-2xl px-3 py-2.5 flex items-center gap-3">
-                  <span className="text-lg shrink-0">🛡️</span>
-                  <div className="text-left min-w-0">
-                    <p className="text-[10px] font-bold text-slate-200 leading-none">{t('home.reassurance_title')}, {currentUser.fullName?.split(' ')[0]}!</p>
-                    {currentUser.orgCode && (
-                      <span className="text-[7px] font-mono text-blue-400 uppercase tracking-wider">{currentUser.orgCode}</span>
-                    )}
-                    <p className="text-[8.5px] text-slate-500 leading-snug mt-0.5">{t('home.reassurance_subtitle')}</p>
+
+                <div className="w-full bg-white/[0.04] dark:bg-slate-950/35 backdrop-blur-md border border-slate-200/60 dark:border-white/10 rounded-2xl px-3.5 py-2.5 flex items-center gap-3">
+                  <SLShieldLogo className="w-7 h-7 shrink-0" />
+                  <div className="text-left min-w-0 flex-1">
+                    <p className="text-xs font-bold text-slate-900 dark:text-slate-100 leading-snug truncate">
+                      {t('home.reassurance_title')}, {currentUser.fullName?.split(' ')[0]}
+                      {currentUser.orgCode ? ` · ${currentUser.orgCode}` : ''}
+                    </p>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug mt-0.5 truncate">{t('home.reassurance_subtitle')}</p>
                   </div>
                 </div>
                 
-                {/* QUICK ACTION SHORTCUTS */}
-                <div className="w-full grid grid-cols-5 gap-1.5 mt-2">
-                  <button onClick={() => setActiveTab('ble')} className="bg-slate-900/60 border border-slate-800 rounded-xl p-2 flex flex-col items-center justify-center gap-1 hover:bg-slate-800 transition-colors shadow-sm">
-                    <span className="text-base leading-none">📡</span>
-                    <span className="text-[7.5px] font-bold text-slate-300 uppercase tracking-widest text-center leading-tight">Devices</span>
-                  </button>
-                  <button onClick={() => setActiveTab('map')} className="bg-slate-900/60 border border-slate-800 rounded-xl p-2 flex flex-col items-center justify-center gap-1 hover:bg-slate-800 transition-colors shadow-sm">
-                    <span className="text-base leading-none">🗺️</span>
-                    <span className="text-[7.5px] font-bold text-slate-300 uppercase tracking-widest text-center leading-tight">Map</span>
-                  </button>
-                  <button onClick={() => setCommerceModalOpen(true)} className="bg-slate-900/60 border border-slate-800 rounded-xl p-2 flex flex-col items-center justify-center gap-1 hover:bg-slate-800 transition-colors shadow-sm">
-                    <span className="text-base leading-none">🛒</span>
-                    <span className="text-[7.5px] font-bold text-slate-300 uppercase tracking-widest text-center leading-tight">Store</span>
-                  </button>
-                  <button onClick={() => setActiveTab('contacts')} className="bg-slate-900/60 border border-slate-800 rounded-xl p-2 flex flex-col items-center justify-center gap-1 hover:bg-slate-800 transition-colors shadow-sm">
-                    <span className="text-base leading-none">👥</span>
-                    <span className="text-[7.5px] font-bold text-slate-300 uppercase tracking-widest text-center leading-tight">Alerts</span>
-                  </button>
-                  <button onClick={() => setActiveTab('vault')} className="bg-slate-900/60 border border-slate-800 rounded-xl p-2 flex flex-col items-center justify-center gap-1 hover:bg-slate-800 transition-colors shadow-sm">
-                    <span className="text-base leading-none">🗄️</span>
-                    <span className="text-[7.5px] font-bold text-slate-300 uppercase tracking-widest text-center leading-tight">Vault</span>
-                  </button>
+                {/* TRANSPARENT MINIMALIST SINGLE-LINE QUICK ACTION MENU */}
+                <div className="w-full pt-1.5" data-testid="home-quick-shortcuts">
+                  <div className="flex items-center justify-between px-1 mb-1.5">
+                    <span className="text-[10px] font-semibold tracking-wide uppercase text-slate-600 dark:text-slate-400">Quick Menu</span>
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400">Swipe</span>
+                  </div>
+                  <div className="flex flex-nowrap items-start gap-2.5 overflow-x-auto snap-x snap-mandatory pb-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                    {[
+                      { id: 'safety', img: qmSafetyFeedImg, label: 'Safety Feed', rim: 'ring-amber-400/35' },
+                      { id: 'profile', img: qmProfileImg, label: 'Profile', rim: 'ring-sky-400/35' },
+                      { id: 'contacts', img: qmContactsImg, label: 'Contacts', rim: 'ring-rose-400/35' },
+                      { id: 'ble', img: qmDevicesImg, label: 'Devices', rim: 'ring-emerald-400/35' },
+                      { id: 'safetycheck', img: qmSafetyCheckImg, label: 'SafetyCheck', rim: 'ring-cyan-400/40' },
+                      { id: 'security', img: qmSecurityPinImg, label: 'Security & PIN', rim: 'ring-violet-400/40' },
+                      { id: 'cameras', icon: <CameraIcon className="w-5 h-5 text-cyan-300" />, label: 'Cameras', rim: 'ring-cyan-400/30' },
+                      { id: 'map', icon: <MapIcon className="w-5 h-5 text-emerald-300" />, label: 'Live Map', rim: 'ring-emerald-400/30' },
+                      { id: 'settings', icon: <SettingsIcon className="w-5 h-5 text-slate-300" />, label: 'Settings', rim: 'ring-slate-400/30' },
+                    ].map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        data-testid={`quick-menu-${item.id}`}
+                        onClick={() => setActiveTab(item.id as TabId)}
+                        className="snap-start shrink-0 w-[74px] min-h-[72px] bg-transparent hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.05] rounded-2xl px-1 py-1.5 flex flex-col items-center justify-start gap-1.5 active:scale-95 transition-all cursor-pointer group"
+                      >
+                        <div
+                          className={`w-12 h-12 rounded-2xl overflow-hidden flex items-center justify-center ring-1 ${item.rim} bg-gradient-to-br from-slate-900/90 via-slate-950/95 to-black/95 shadow-[0_6px_18px_rgba(0,0,0,0.35)] group-hover:scale-105 transition-transform`}
+                        >
+                          {'img' in item && item.img ? (
+                            <img
+                              src={item.img}
+                              alt={item.label}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            item.icon
+                          )}
+                        </div>
+                        <span className="text-[10.5px] font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap leading-tight tracking-tight">
+                          {item.label}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
             </div>
+          )}
+
+          {activeTab === 'safety' && (
+            <ErrorBoundary tabName="Safety Feed">
+              <Suspense fallback={<div className="text-center text-slate-500 text-xs py-8">Loading Local Safety Feed...</div>}>
+                <SafetyFeed onOpenMap={() => setActiveTab('map')} />
+              </Suspense>
+            </ErrorBoundary>
+          )}
+
+          {activeTab === 'safetycheck' && (
+            <ErrorBoundary tabName="SafetyCheck">
+              <div className="animate-fadeIn pb-8">
+                <Suspense fallback={<div className="text-center text-slate-500 text-xs py-8">Loading SafetyCheck...</div>}>
+                  <SafetyIntelToolkit />
+                </Suspense>
+              </div>
+            </ErrorBoundary>
+          )}
+
+          {activeTab === 'security' && (
+            <ErrorBoundary tabName="Security & PIN">
+              <div className="animate-fadeIn pb-8">
+                <Suspense fallback={<div className="text-center text-slate-500 text-xs py-8">Loading Security &amp; PIN...</div>}>
+                  <SecurityPinHub onOpenVault={() => setActiveTab('vault')} />
+                </Suspense>
+              </div>
+            </ErrorBoundary>
           )}
 
           {activeTab === 'deck' && (
@@ -1214,8 +1642,12 @@ const App: React.FC = () => {
 
                 {/* User Info inside drawer */}
                 <button onClick={() => { setActiveTab('profile'); setIsDrawerOpen(false); }} className="w-full p-3 bg-slate-900/40 border border-slate-900 rounded-2xl text-left flex items-center gap-3 hover:bg-slate-900/80 transition-colors cursor-pointer">
-                  <div className="w-9 h-9 rounded-full bg-slate-800/80 border border-slate-750 flex items-center justify-center text-base shadow-inner">
-                    👤
+                  <div className="w-9 h-9 rounded-full bg-slate-800/80 border border-slate-750 flex items-center justify-center text-base shadow-inner overflow-hidden shrink-0">
+                    {currentUser.avatarUrl ? (
+                      <img src={currentUser.avatarUrl} alt={currentUser.fullName} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                    ) : (
+                      '👤'
+                    )}
                   </div>
                   <div className="space-y-0.5 min-w-0 flex-1">
                     <div className="text-xs font-black text-slate-200 truncate">{currentUser.fullName}</div>
@@ -1242,6 +1674,21 @@ const App: React.FC = () => {
                     <div className="text-left">
                       <p className="text-xs font-extrabold uppercase font-display leading-none">{t('tab.home')}</p>
                       <p className="text-[7.5px] font-mono text-slate-500 mt-0.5">Control cockpit & beacon</p>
+                    </div>
+                  </button>
+
+                  <button
+                    onClick={() => { setActiveTab('safety'); setIsDrawerOpen(false); }}
+                    className={`w-full flex items-center gap-3 p-2.5 rounded-xl transition-all border ${
+                      activeTab === 'safety'
+                        ? 'bg-amber-500/10 border-amber-500/20 text-amber-500 font-bold'
+                        : 'bg-transparent border-transparent text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900/40 hover:text-slate-900 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <span className="text-sm shrink-0">📰</span>
+                    <div className="text-left">
+                      <p className="text-xs font-extrabold uppercase font-display leading-none">Local Safety Feed</p>
+                      <p className="text-[7.5px] font-mono text-slate-500 mt-0.5">Area advisories &amp; hotspot alerts</p>
                     </div>
                   </button>
 
@@ -1276,6 +1723,36 @@ const App: React.FC = () => {
                   </button>
 
                   <button
+                    onClick={() => { setActiveTab('safetycheck'); setIsDrawerOpen(false); }}
+                    className={`w-full flex items-center gap-3 p-2.5 rounded-xl transition-all border ${
+                      activeTab === 'safetycheck'
+                        ? 'bg-cyan-500/10 border-cyan-500/20 text-cyan-400 font-bold'
+                        : 'bg-transparent border-transparent text-slate-400 hover:bg-slate-900/40 hover:text-slate-200'
+                    }`}
+                  >
+                    <img src={qmSafetyCheckImg} alt="SafetyCheck" className="w-5 h-5 rounded-md object-cover shrink-0" />
+                    <div className="text-left">
+                      <p className="text-xs font-extrabold uppercase font-display leading-none">SafetyCheck</p>
+                      <p className="text-[7.5px] font-mono text-slate-500 mt-0.5">Reverse face, photo &amp; link lookup</p>
+                    </div>
+                  </button>
+
+                  <button
+                    onClick={() => { setActiveTab('security'); setIsDrawerOpen(false); }}
+                    className={`w-full flex items-center gap-3 p-2.5 rounded-xl transition-all border ${
+                      activeTab === 'security'
+                        ? 'bg-violet-500/10 border-violet-500/20 text-violet-400 font-bold'
+                        : 'bg-transparent border-transparent text-slate-400 hover:bg-slate-900/40 hover:text-slate-200'
+                    }`}
+                  >
+                    <img src={qmSecurityPinImg} alt="Security & PIN" className="w-5 h-5 rounded-md object-cover shrink-0" />
+                    <div className="text-left">
+                      <p className="text-xs font-extrabold uppercase font-display leading-none">Security &amp; PIN</p>
+                      <p className="text-[7.5px] font-mono text-slate-500 mt-0.5">Safe PIN, Duress PIN &amp; Biometrics</p>
+                    </div>
+                  </button>
+
+                  <button
                     onClick={() => { setActiveTab('vault'); setIsDrawerOpen(false); }}
                     className={`w-full flex items-center gap-3 p-2.5 rounded-xl transition-all border ${
                       activeTab === 'vault'
@@ -1283,10 +1760,10 @@ const App: React.FC = () => {
                         : 'bg-transparent border-transparent text-slate-400 hover:bg-slate-900/40 hover:text-slate-200'
                     }`}
                   >
-                    <span className="text-sm shrink-0">🛡️</span>
+                    <span className="text-sm shrink-0">🔐</span>
                     <div className="text-left">
-                      <p className="text-xs font-extrabold uppercase font-display leading-none">{t('tab.vault')}</p>
-                      <p className="text-[7.5px] font-mono text-slate-500 mt-0.5">Secure files & app locking</p>
+                      <p className="text-xs font-extrabold uppercase font-display leading-none">Password Vault</p>
+                      <p className="text-[7.5px] font-mono text-slate-500 mt-0.5">AES-256 encrypted logins</p>
                     </div>
                   </button>
 
@@ -1485,6 +1962,27 @@ const App: React.FC = () => {
                     <span className={`absolute top-0.5 bottom-0.5 w-4 bg-white rounded-full transition-all ${isFloatingWidgetDeployed ? 'right-0.5' : 'left-0.5'}`} />
                   </button>
                 </div>
+
+                {/* Toggle-removable Kleva AI Floating Icon */}
+                <div className="flex items-center justify-between bg-slate-950 border border-slate-900 px-3 py-2.5 rounded-xl">
+                  <div className="flex flex-col">
+                    <span className="text-[9px] font-bold text-slate-300 uppercase tracking-wider font-mono block">
+                      ✨ KLEVA AI ICON
+                    </span>
+                    <span className="text-[7.5px] text-slate-500 font-mono mt-0.5">Floating AI shortcut</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !showKlevaFloatingIcon;
+                      setShowKlevaFloatingIcon(next);
+                      addToast(next ? 'Kleva AI icon shown.' : 'Kleva AI icon hidden.', 'info');
+                    }}
+                    className={`w-10 h-5 rounded-full relative transition-colors ${showKlevaFloatingIcon ? 'bg-emerald-500' : 'bg-slate-700'}`}
+                  >
+                    <span className={`absolute top-0.5 bottom-0.5 w-4 bg-white rounded-full transition-all ${showKlevaFloatingIcon ? 'right-0.5' : 'left-0.5'}`} />
+                  </button>
+                </div>
               </div>
 
 
@@ -1522,7 +2020,7 @@ const App: React.FC = () => {
   };
 
   return (
-    <div className={`min-h-screen w-full bg-slate-950 text-slate-100 flex flex-col font-sans select-none overflow-y-auto ${getThemeClass()} ${demoMode ? 'scanlines' : ''}`}>
+    <div className={`min-h-[100dvh] w-full bg-transparent text-slate-900 dark:text-slate-100 flex flex-col font-sans select-none overflow-y-auto ${getThemeClass()} ${demoMode ? 'scanlines' : ''}`}>
       <GlobalBackground />
       {showSplash && <SplashReveal onComplete={() => setShowSplash(false)} />}
       {trialExpired && <TrialLockOverlay />}
@@ -1535,9 +2033,30 @@ const App: React.FC = () => {
       
 
       {mapsQuotaError && (
-        <div className="sticky top-0 z-[99998] w-full bg-amber-950/95 border-b border-amber-500/40 px-4 py-2 text-amber-200 text-xs font-mono flex items-center justify-between gap-3">
-          <span>⚠️ {mapsQuotaError} (Emergency dispatch remains unaffected.)</span>
-          <button onClick={() => setMapsQuotaError(null)} className="text-amber-400 hover:text-white font-bold px-2">Dismiss</button>
+        <div
+          role="alert"
+          className="sticky top-0 z-[99998] flex items-center justify-between gap-4 bg-amber-50 border-b border-amber-200 px-4 py-3 text-sm text-amber-900"
+        >
+          <span>
+            <strong>Google Maps daily quota reached.</strong>{' '}
+            The map cannot load right now — you can switch to Open Live Map or 3D Map, or continue with your own Google Cloud API key. (Emergency dispatch remains unaffected.){' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-medium hover:text-amber-950"
+            >
+              Learn how to fix this
+            </a>
+          </span>
+          <button
+            type="button"
+            onClick={() => setMapsQuotaError(null)}
+            aria-label="Dismiss Google Maps quota notice"
+            className="text-amber-700 hover:text-amber-950 font-bold text-lg leading-none px-1"
+          >
+            &times;
+          </button>
         </div>
       )}
 
@@ -1722,11 +2241,88 @@ const App: React.FC = () => {
         </AnimatePresence>
       </div>
 
-      {/* Lizzy AI Safety Assistant Drawer/Modal (launched from Hamburger Menu) */}
+      {/* Post-Emergency AI Follow-Up Card (appears automatically after any emergency is disarmed or resolved) */}
+      <AnimatePresence>
+        {postEmergencyPrompt && !isLizzyOpen && !decoyActive && (
+          <motion.div
+            initial={{ opacity: 0, y: 24, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 20, scale: 0.96 }}
+            className="fixed bottom-20 right-4 left-4 sm:left-auto sm:w-[370px] z-[115] bg-slate-900/95 backdrop-blur-md border border-emerald-500/40 rounded-2xl p-4 shadow-2xl text-left"
+          >
+            <div className="flex items-start justify-between gap-2 mb-2">
+              <div>
+                <p className="text-[10px] font-mono font-bold uppercase tracking-widest text-emerald-400">
+                  Post-Emergency Care Check-In
+                </p>
+                <h4 className="text-sm font-bold text-white mt-0.5">
+                  Are you safe right now?
+                </h4>
+              </div>
+              <button
+                type="button"
+                onClick={dismissPostEmergencyPrompt}
+                className="text-slate-400 hover:text-white text-xs px-1.5 py-0.5"
+                aria-label="Dismiss post-emergency check-in"
+              >
+                ✕
+              </button>
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed mb-3">
+              Lizzy AI can talk with you live, guide you through calming breaths, or help draft an update for your contacts or SAPS.
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => openLizzyCompanion('voice')}
+                className="py-2 px-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-mono font-bold uppercase tracking-wider transition-colors"
+              >
+                🎙️ Live Voice
+              </button>
+              <button
+                type="button"
+                onClick={() => openLizzyCompanion('chat')}
+                className="py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-mono font-bold uppercase tracking-wider transition-colors"
+              >
+                💬 Care Chat
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Single Compact Toggle-Removable Kleva AI Floating Icon */}
+      {showKlevaFloatingIcon && !isLizzyOpen && !decoyActive && !showSplash && (
+        <div className="fixed bottom-4 right-4 z-[110]" data-testid="floating-ai-launcher">
+          <button
+            type="button"
+            onClick={() => openLizzyCompanion('chat')}
+            title="Open Kleva AI Assistant (Hide anytime in Settings or drawer)"
+            aria-label="Open Kleva AI Assistant"
+            className="w-11 h-11 rounded-full bg-slate-950/95 hover:bg-slate-900 border border-emerald-400/50 shadow-[0_6px_20px_rgba(16,185,129,0.3)] flex items-center justify-center overflow-hidden transition-transform hover:scale-105 active:scale-95 cursor-pointer backdrop-blur-md"
+          >
+            {!klevaLogoFailed ? (
+              <img
+                src={klevaLogo}
+                alt="Kleva AI"
+                onError={() => setKlevaLogoFailed(true)}
+                className="w-7 h-7 object-contain"
+              />
+            ) : (
+              <SLShieldLogo className="w-7 h-7" />
+            )}
+          </button>
+        </div>
+      )}
+
+      {/* Lizzy / Kleva AI Safety & Post-Emergency Companion Drawer */}
       <Suspense fallback={null}><KlevaBot isOpen={isLizzyOpen} onClose={() => setIsLizzyOpen(false)} /></Suspense>
 
-      {/* Sizable Movable Deployed Floating Panic Button Widget */}
-      <FloatingPanicWidget />
+      {/* Incoming FCM Emergency Contact Ring Modal */}
+      <IncomingEmergencyRingModal />
+
+      {/* Sizable Movable Deployed Floating Panic Button Widget — Only when user profile is active */}
+      {currentUser && !decoyActive && <FloatingPanicWidget />}
 
       {/* SafetyLink Core SA-Pty Commerce Center & Quotation Portal */}
       <FirstLaunchDisclaimer />

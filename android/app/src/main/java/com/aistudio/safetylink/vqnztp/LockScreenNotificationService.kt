@@ -107,7 +107,9 @@ class LockScreenNotificationService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_dialog_alert)
+            .setSmallIcon(R.drawable.ic_stat_safetylink)
+            .setLargeIcon(android.graphics.BitmapFactory.decodeResource(resources, R.mipmap.ic_launcher))
+            .setColor(0xFF10B981.toInt())
             .setContentTitle("SafetyLink Active")
             .setContentText("Emergency Ready • SOS • Watch Me • BLE • Sync")
             .setContentIntent(openPi)

@@ -5,8 +5,10 @@ import { LogoSetPart } from './LogoSetPart';
 import { PricingModal } from './PricingModal';
 import { CinematicClosingLogo } from './CinematicClosingLogo';
 import { VoiceAccessibilityAssistant } from './VoiceAccessibilityAssistant';
+import { PopiaLegalModal } from './PopiaLegalModal';
 import { motion, AnimatePresence } from 'motion/react';
 import { ASSETS } from '../utils/cloudinary';
+import { generateOrganizationCode } from '../utils/orgCode';
 
 const slide1 = ASSETS.logo;
 const slide2 = ASSETS.logo;
@@ -50,7 +52,11 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
   const [loginUsername, setLoginUsername] = useState('');
   const [loginOrgCode, setLoginOrgCode] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [loginError, setLoginError] = useState('');
+  const [isSubmittingAuth, setIsSubmittingAuth] = useState(false);
+  const [isGoogleLoading, setIsGoogleLoading] = useState(false);
+  const [showPopia, setShowPopia] = useState(false);
   const [showReferralInput, setShowReferralInput] = useState(false);
   const [loginReferralCode, setLoginReferralCode] = useState(() => {
     return localStorage.getItem('sl_pending_referral') || '';
@@ -133,6 +139,7 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
 
   const handleLoginSubmit = async (e: React.FormEvent, skipPasswordCheck = false) => {
     if (e?.preventDefault) e.preventDefault();
+    if (isSubmittingAuth) return;
     setLoginError('');
 
     const cleanUsername = loginUsername.trim();
@@ -144,22 +151,28 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
       return;
     }
 
-    const res = await login(cleanUsername || cleanOrg, skipPasswordCheck ? '' : cleanPassword, cleanOrg, skipPasswordCheck);
-    if (!res.success) {
-      setLoginError(res.error || 'Invalid credentials or code combination.');
-    } else if (loginReferralCode.trim() && !referralApplied) {
-      const { users } = useAppStore.getState();
-      const user = users.find(u => u.username.toLowerCase() === cleanUsername.toLowerCase());
-      if (user && !user.referredByCode) {
-        applyReferralCode(loginReferralCode.trim(), user.id);
-        setReferralApplied(true);
-        localStorage.removeItem('sl_pending_referral');
+    setIsSubmittingAuth(true);
+    try {
+      const res = await login(cleanUsername || cleanOrg, skipPasswordCheck ? '' : cleanPassword, cleanOrg, skipPasswordCheck);
+      if (!res.success) {
+        setLoginError(res.error || 'Invalid credentials or code combination.');
+      } else if (loginReferralCode.trim() && !referralApplied) {
+        const { users } = useAppStore.getState();
+        const user = users.find(u => u.username.toLowerCase() === cleanUsername.toLowerCase());
+        if (user && !user.referredByCode) {
+          applyReferralCode(loginReferralCode.trim(), user.id);
+          setReferralApplied(true);
+          localStorage.removeItem('sl_pending_referral');
+        }
       }
+    } finally {
+      setIsSubmittingAuth(false);
     }
   };
 
   const handleUserRegister = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmittingAuth) return;
     setUserError('');
     setUserSuccessMsg('');
 
@@ -187,29 +200,34 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
     const effectivePassword = userPassword.trim();
     const effectiveOrgCode = userOrgCode.trim();
 
-    const res = await registerUser({
-      username: userUsername.trim(),
-      password: effectivePassword,
-      role: userRole,
-      fullName: effectiveFullName,
-      phone: effectivePhone,
-      whatsapp: userWhatsapp,
-      avatarUrl: userAvatar,
-      email: userEmail.trim(),
-      orgCode: effectiveOrgCode,
-      pinCode: userPinInput.trim(),
-      duressPin: userDuressPinInput.trim() || undefined,
-      autoLogin: true
-    });
+    setIsSubmittingAuth(true);
+    try {
+      const res = await registerUser({
+        username: userUsername.trim(),
+        password: effectivePassword,
+        role: userRole,
+        fullName: effectiveFullName,
+        phone: effectivePhone,
+        whatsapp: userWhatsapp,
+        avatarUrl: userAvatar,
+        email: userEmail.trim(),
+        orgCode: effectiveOrgCode,
+        pinCode: userPinInput.trim(),
+        duressPin: userDuressPinInput.trim() || undefined,
+        autoLogin: true
+      });
 
-    if (res.success) {
-      setUserSuccessMsg(
-        res.provisionalOffline
-          ? 'Provisional offline profile created! Sync will complete automatically when online.'
-          : 'Profile created successfully! Opening your SafetyLink Console...'
-      );
-    } else {
-      setUserError(res.error || 'Registration failed.');
+      if (res.success) {
+        setUserSuccessMsg(
+          res.provisionalOffline
+            ? 'Provisional offline profile created! Sync will complete automatically when online.'
+            : 'Profile synced with server! Opening your SafetyLink Console...'
+        );
+      } else {
+        setUserError(res.error || 'Registration failed.');
+      }
+    } finally {
+      setIsSubmittingAuth(false);
     }
   };
 
@@ -223,14 +241,14 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
 
     setTimeout(() => {
       const { organizations } = useAppStore.getState();
-      const isFamily = orgName.toLowerCase().includes('family') || orgName.toLowerCase().includes('home');
-      const prefix = isFamily ? 'SL-FAM' : 'SL-ORG';
-      const existing = organizations.filter(o => o.id.startsWith(prefix));
-      const nextNum = existing.length + 1;
-      const code = `${prefix}-${nextNum.toString().padStart(3, '0')}`;
+      const existingIds = new Set(organizations.map((o) => o.id.toUpperCase()));
+      let code = generateOrganizationCode(orgName);
+      for (let i = 0; i < 8 && existingIds.has(code); i++) {
+        code = generateOrganizationCode(orgName);
+      }
       setGeneratedOrgId(code);
       setIsGenerating(false);
-    }, 1200);
+    }, 500);
   };
 
   const handleOrgRegister = async (e: React.FormEvent) => {
@@ -261,26 +279,7 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
     }
 
     const newOrg = res;
-    if (newOrg.approved === false) {
-      setOrgSuccessMsg(`Registered successfully! Unique Code: ${newOrg.id}. Awaiting registry approval from Super Admin...`);
-      const prefillEmail = orgEmail.trim();
-      const prefillOrgId = newOrg.id;
-      setTimeout(() => {
-        setView('LOGIN');
-        setLoginUsername(prefillEmail);
-        setLoginOrgCode(prefillOrgId);
-        setOrgSuccessMsg('');
-        setOrgName('');
-        setOrgContactName('');
-        setOrgEmail('');
-        setOrgPassword('');
-        setGeneratedOrgId('');
-        setShowIdApplication(false);
-      }, 3000);
-      return;
-    }
-
-    // registerOrganization() already persisted the org session into currentOrg + sl_remembered_orgs.
+    // registerOrganization() immediately activates and persists the org session into currentOrg + sl_remembered_orgs.
     setOrgSuccessMsg(`Organization provisioned (${newOrg.id}). Opening Commander Deck...`);
   };
 
@@ -511,14 +510,24 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
               </div>
               <div className="flex flex-col mt-2">
                 <label className="text-[9px] font-bold text-slate-400 mb-1.5 uppercase tracking-wider">Password</label>
-                <input
-                  type="password"
-                  value={loginPassword}
-                  onChange={e => setLoginPassword(e.target.value)}
-                  placeholder="••••••••"
-                  className="bg-slate-950 border border-slate-900 rounded-2xl p-3.5 text-xs text-slate-100 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500/10 font-mono transition-all"
-                  required
-                />
+                <div className="relative">
+                  <input
+                    type={showLoginPassword ? 'text' : 'password'}
+                    value={loginPassword}
+                    onChange={e => setLoginPassword(e.target.value)}
+                    placeholder="••••••••"
+                    className="w-full bg-slate-950 border border-slate-900 rounded-2xl p-3.5 pr-16 text-xs text-slate-100 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500/10 font-mono transition-all"
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowLoginPassword((prev) => !prev)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono font-bold uppercase tracking-wider text-slate-400 hover:text-slate-100 transition-colors"
+                    aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                  >
+                    {showLoginPassword ? 'HIDE' : 'SHOW'}
+                  </button>
+                </div>
               </div>
 
               {/* REFERRAL CODE — collapsible */}
@@ -642,9 +651,10 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
 
                <button
                 type="submit"
-                className="w-full py-3.5 px-4 bg-blue-600 hover:bg-blue-500 border border-blue-500/20 transition-all text-white text-xs font-bold rounded-2xl uppercase tracking-widest shadow-lg shadow-blue-950 font-mono"
+                disabled={isSubmittingAuth || isGoogleLoading}
+                className="w-full py-3.5 px-4 bg-blue-600 hover:bg-blue-500 disabled:opacity-60 border border-blue-500/20 transition-all text-white text-xs font-bold rounded-2xl uppercase tracking-widest shadow-lg shadow-blue-950 font-mono"
               >
-                Sign In to Console
+                {isSubmittingAuth ? 'Verifying Credentials...' : 'Sign In to Console'}
               </button>
 
               <div className="relative flex py-2 items-center">
@@ -655,17 +665,24 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
 
               <button
                 type="button"
+                disabled={isGoogleLoading || isSubmittingAuth}
                 onClick={async () => {
-                  const res = await signInWithGoogle();
-                  if (!res.success) {
-                    if (res.error?.includes('missing initial state') || res.error?.includes('sessionStorage') || res.error?.includes('cross-origin')) {
-                      setLoginError('Iframe Error: Browser blocked Google Sign-In. Please open the app in a new tab (top right icon) to use Google Sign-In, or use a demo profile.');
-                    } else {
-                      setLoginError(res.error || 'Google Sign-In failed.');
+                  setLoginError('');
+                  setIsGoogleLoading(true);
+                  try {
+                    const res = await signInWithGoogle();
+                    if (!res.success) {
+                      if (res.error?.includes('missing initial state') || res.error?.includes('sessionStorage') || res.error?.includes('cross-origin')) {
+                        setLoginError('Iframe Error: Browser blocked Google Sign-In. Please open the app in a new tab (top right icon) to use Google Sign-In.');
+                      } else {
+                        setLoginError(res.error || 'Google Sign-In failed.');
+                      }
                     }
+                  } finally {
+                    setIsGoogleLoading(false);
                   }
                 }}
-                className="w-full py-3.5 px-4 bg-white hover:bg-gray-100 transition-all text-slate-900 text-xs font-bold rounded-2xl uppercase tracking-widest shadow-lg flex items-center justify-center gap-3 font-mono"
+                className="w-full py-3.5 px-4 bg-white hover:bg-gray-100 disabled:opacity-60 transition-all text-slate-900 text-xs font-bold rounded-2xl uppercase tracking-widest shadow-lg flex items-center justify-center gap-3 font-mono"
               >
                 <svg className="w-4 h-4" viewBox="0 0 24 24">
                   <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
@@ -674,7 +691,7 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
                   <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/>
                   <path d="M1 1h22v22H1z" fill="none"/>
                 </svg>
-                Sign In with Google
+                {isGoogleLoading ? 'Connecting Google...' : 'Sign In with Google'}
               </button>
 
               <div className="flex justify-between text-[10px] pt-4 border-t border-slate-900 font-mono font-bold uppercase tracking-wider">
@@ -965,9 +982,10 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
               )}
               <button
                 type="submit"
-                className="w-full py-3.5 px-4 bg-blue-600 hover:bg-blue-500 border border-blue-500/20 transition-all text-white text-xs font-bold rounded-2xl uppercase tracking-widest shadow-lg shadow-blue-950 font-mono"
+                disabled={isSubmittingAuth || isGoogleLoading}
+                className="w-full py-3.5 px-4 bg-blue-600 hover:bg-blue-500 disabled:opacity-60 border border-blue-500/20 transition-all text-white text-xs font-bold rounded-2xl uppercase tracking-widest shadow-lg shadow-blue-950 font-mono"
               >
-                Create Account Profile
+                {isSubmittingAuth ? 'Creating & Syncing Profile...' : 'Create Account Profile'}
               </button>
 
               <div className="relative flex py-2 items-center">
@@ -978,13 +996,20 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
 
               <button
                 type="button"
+                disabled={isGoogleLoading || isSubmittingAuth}
                 onClick={async () => {
-                  const res = await signInWithGoogle();
-                  if (!res.success) {
-                    setUserError(res.error || 'Google Sign-Up failed.');
+                  setUserError('');
+                  setIsGoogleLoading(true);
+                  try {
+                    const res = await signInWithGoogle();
+                    if (!res.success) {
+                      setUserError(res.error || 'Google Sign-Up failed.');
+                    }
+                  } finally {
+                    setIsGoogleLoading(false);
                   }
                 }}
-                className="w-full py-3.5 px-4 bg-white hover:bg-gray-100 transition-all text-slate-900 text-xs font-bold rounded-2xl uppercase tracking-widest shadow-lg flex items-center justify-center gap-3 font-mono"
+                className="w-full py-3.5 px-4 bg-white hover:bg-gray-100 disabled:opacity-60 transition-all text-slate-900 text-xs font-bold rounded-2xl uppercase tracking-widest shadow-lg flex items-center justify-center gap-3 font-mono"
               >
                 <svg className="w-4 h-4" viewBox="0 0 24 24">
                   <path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/>
@@ -993,7 +1018,7 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
                   <path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/>
                   <path d="M1 1h22v22H1z" fill="none"/>
                 </svg>
-                Sign Up with Google
+                {isGoogleLoading ? 'Connecting Google...' : 'Sign Up with Google'}
               </button>
 
               <div className="text-center pt-2">
@@ -1293,13 +1318,23 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
             </a>
           </div>
         </div>
+        <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+          <button
+            type="button"
+            onClick={() => setShowPopia(true)}
+            className="text-[10px] font-mono text-slate-400 hover:text-emerald-400 underline cursor-pointer transition-colors"
+          >
+            POPIA Privacy Policy &amp; Emergency Terms (10111 / 112)
+          </button>
+        </div>
         <p className="text-[9px] text-slate-600 font-mono uppercase tracking-[0.2em]">
-          SECURE ENCRYPTED MESH MATRIX // DEEPMIND SECURITY Blueprints
+          SAFETYLINK DOES NOT REPLACE 10111, 112, OR 10177
         </p>
         <p className="text-[8px] text-amber-500/60 font-mono uppercase tracking-[0.25em] font-black">
-          POWERED BY TM MEDIA SOLUTIONS
+          TM MEDIA SOLUTIONS · REG: 2018/500191/07
         </p>
       </div>
+      <PopiaLegalModal open={showPopia} onClose={() => setShowPopia(false)} />
     </div>
   );
 };

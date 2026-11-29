@@ -36,6 +36,7 @@ public class PanicService extends Service {
     private static final String TAG = "PanicService";
     public static final String ACTION_TRIGGER_PANIC = "com.aistudio.safetylink.ACTION_TRIGGER_PANIC";
     public static final String ACTION_CANCEL_PANIC = "com.aistudio.safetylink.ACTION_CANCEL_PANIC";
+    public static final String ACTION_DURESS_DISPATCH = "com.aistudio.safetylink.ACTION_DURESS_DISPATCH";
     private static final String CHANNEL_ID = "safetylink_emergency_channel";
     private static final int NOTIFICATION_ID = 9911;
 
@@ -77,7 +78,7 @@ public class PanicService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        startForeground(NOTIFICATION_ID, buildNotification("SafetyLink Core Active", "Autonomous emergency guard armed"));
+        startForeground(NOTIFICATION_ID, buildNotification("SafetyLink Core Active", "Autonomous emergency guard armed", false));
 
         if (intent != null) {
             String action = intent.getAction();
@@ -109,18 +110,37 @@ public class PanicService extends Service {
                         ? intent.getStringExtra("triggeredBy").trim()
                         : prefs.getString("sl_user_id", prefs.getString("sl_name", "USER"));
 
-                boolean directDispatch = intent.getBooleanExtra("directDispatch", false);
+                int configuredCountdown = intent.hasExtra("countdownSeconds")
+                        ? intent.getIntExtra("countdownSeconds", prefs.getInt("sos_countdown_seconds", 10))
+                        : prefs.getInt("sos_countdown_seconds", 10);
+                configuredCountdown = Math.max(0, Math.min(30, configuredCountdown));
+
+                boolean directDispatch = intent.getBooleanExtra("directDispatch", false) || configuredCountdown == 0;
                 if (directDispatch) {
-                    Log.i(TAG, "Direct dispatch requested — executing emergency dispatch immediately");
+                    Log.i(TAG, "Direct/0s dispatch requested — executing emergency dispatch immediately");
                     countdownHandler.removeCallbacks(countdownRunnable);
-                    triggerFinalSOS();
+                    triggerFinalSOS(false);
                 } else if (activeCountdown) {
-                    Log.i(TAG, "Countdown already active (" + currentSeconds + "s remaining); ignoring redundant trigger");
+                    Log.i(TAG, "Countdown already active (" + currentSeconds + "s remaining); bringing lock-screen countdown forward");
+                    launchForcedCountdownActivity();
                 } else {
-                    startPanicSequence();
+                    startPanicSequence(configuredCountdown);
                 }
             } else if (ACTION_CANCEL_PANIC.equals(action)) {
-                cancelPanicSequence();
+                boolean pinVerified = intent.getBooleanExtra("pinVerified", false);
+                if (pinVerified || !activeCountdown) {
+                    cancelPanicSequence();
+                } else {
+                    Log.w(TAG, "Blocked unverified SOS cancel attempt — opening mandatory PIN lock screen");
+                    launchForcedCountdownActivity();
+                }
+            } else if (ACTION_DURESS_DISPATCH.equals(action)) {
+                Log.w(TAG, "Covert Duress PIN entered — hiding countdown UI and executing silent emergency dispatch");
+                activeCountdown = false;
+                countdownHandler.removeCallbacks(countdownRunnable);
+                removeOverlay();
+                notifyBridgeStatus("DURESS_SILENT", 0);
+                triggerFinalSOS(true);
             }
         }
         return START_STICKY;
@@ -128,18 +148,36 @@ public class PanicService extends Service {
 
     private String pendingPhones = "";
 
-    private void startPanicSequence() {
+    private void launchForcedCountdownActivity() {
+        try {
+            Intent countdownIntent = new Intent(this, PanicCountdownActivity.class);
+            countdownIntent.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK
+                            | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                            | Intent.FLAG_ACTIVITY_NO_USER_ACTION
+            );
+            startActivity(countdownIntent);
+        } catch (Exception e) {
+            Log.w(TAG, "Could not directly start PanicCountdownActivity (full-screen notification intent will present it): " + e.getMessage());
+        }
+    }
+
+    private void startPanicSequence(int countdownSec) {
         if (activeCountdown) {
             Log.w(TAG, "Panic countdown is already active");
+            launchForcedCountdownActivity();
             return;
         }
 
         activeCountdown = true;
-        currentSeconds = 10;
+        currentSeconds = Math.max(1, Math.min(30, countdownSec));
         lastStatus = "COUNTDOWN";
 
         acquireWakeLock();
         notifyBridgeStatus("COUNTDOWN", currentSeconds);
+        updateNotification("SOS ACTIVATING IN " + currentSeconds + "s", "4-digit PIN required to disarm", true);
+        launchForcedCountdownActivity();
         showOverlayCountdown();
 
         countdownHandler.removeCallbacks(countdownRunnable);
@@ -156,8 +194,8 @@ public class PanicService extends Service {
 
         notifyBridgeStatus("CANCELLED", 0);
         if (wasActive) {
-            updateNotification("SafetyLink Secured", "Emergency alert cancelled by user");
-            Log.i(TAG, "SOS sequence cleanly disarmed");
+            updateNotification("SafetyLink Secured", "Emergency alert disarmed with verified PIN", false);
+            Log.i(TAG, "SOS sequence cleanly disarmed with verified PIN");
         }
         stopSelf();
     }
@@ -170,30 +208,38 @@ public class PanicService extends Service {
             if (currentSeconds > 0) {
                 updateOverlayCountdown(currentSeconds);
                 notifyBridgeStatus("COUNTDOWN", currentSeconds);
-                updateNotification("🚨 SOS ACTIVATING IN " + currentSeconds + "s", "Tap cancel to disarm immediately");
+                updateNotification("SOS ACTIVATING IN " + currentSeconds + "s", "Tap to enter 4-digit PIN to disarm", true);
                 currentSeconds--;
                 countdownHandler.postDelayed(this, 1000);
             } else {
-                triggerFinalSOS();
+                triggerFinalSOS(false);
             }
         }
     };
 
-    private void triggerFinalSOS() {
+    private void triggerFinalSOS(boolean covertDuress) {
         activeCountdown = false;
-        lastStatus = "DISPATCHING";
+        lastStatus = covertDuress ? "DURESS_DISPATCHING" : "DISPATCHING";
         removeOverlay();
 
-        notifyBridgeStatus("DISPATCHING", 0);
-        updateNotification("🚨 EMERGENCY SOS DISPATCHING", "Sending SMS, calls, and notifying mesh responders...");
+        if (!covertDuress) {
+            notifyBridgeStatus("DISPATCHING", 0);
+            updateNotification("EMERGENCY SOS DISPATCHING", "Sending SMS, calls, and notifying mesh responders...", false);
+        } else {
+            // Keep screen quiet and unobtrusive for coercive actor
+            updateNotification("SafetyLink Core Active", "Protection standing by", false);
+        }
 
         String incidentId = "INC-" + System.currentTimeMillis();
+        String dispatchDesc = covertDuress
+                ? "[DURESS COVERT ALERT] " + pendingDescription
+                : pendingDescription;
 
         EmergencyService.getInstance().dispatchEmergency(
                 this,
                 pendingPhone,
                 pendingPhones,
-                pendingDescription,
+                dispatchDesc,
                 incidentId,
                 pendingLat,
                 pendingLng,
@@ -212,13 +258,15 @@ public class PanicService extends Service {
                         } else {
                             lastStatus = "PARTIAL_SUCCESS";
                         }
-                        notifyBridgeStatus(lastStatus, 0);
 
-                        String title = "DISPATCHED".equals(lastStatus)
-                                ? "🚨 SOS DISPATCHED"
-                                : ("FAILED".equals(lastStatus) ? "❌ SOS DISPATCH FAILED" : "⚠️ SOS PARTIAL DISPATCH");
-                        String msg = "SMS: " + result.smsStatus + " | Call: " + result.callStatus + " | Sync: " + result.backendSyncStatus;
-                        updateNotification(title, msg);
+                        if (!covertDuress) {
+                            notifyBridgeStatus(lastStatus, 0);
+                            String title = "DISPATCHED".equals(lastStatus)
+                                    ? "SOS DISPATCHED"
+                                    : ("FAILED".equals(lastStatus) ? "SOS DISPATCH FAILED" : "SOS PARTIAL DISPATCH");
+                            String msg = "SMS: " + result.smsStatus + " | Call: " + result.callStatus + " | Sync: " + result.backendSyncStatus;
+                            updateNotification(title, msg, false);
+                        }
 
                         releaseWakeLock();
                     }
@@ -252,10 +300,11 @@ public class PanicService extends Service {
 
     private void showOverlayCountdown() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
-            Log.w(TAG, "No overlay permission; using notification countdown");
+            Log.w(TAG, "No overlay permission; relying on full-screen lock-screen PanicCountdownActivity");
             return;
         }
 
+        if (overlayView != null) return;
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         if (windowManager == null) return;
 
@@ -263,56 +312,49 @@ public class PanicService extends Service {
             LinearLayout container = new LinearLayout(this);
             container.setOrientation(LinearLayout.VERTICAL);
             container.setGravity(Gravity.CENTER);
-            container.setBackgroundColor(Color.parseColor("#EE020617")); // 93% opaque deep space
-            container.setPadding(48, 48, 48, 48);
+            container.setBackgroundColor(Color.parseColor("#E8020617"));
+            container.setPadding(40, 28, 40, 28);
 
             TextView warningHeader = new TextView(this);
-            warningHeader.setText("🚨 EMERGENCY SOS INITIATED 🚨");
+            warningHeader.setText("EMERGENCY SOS COUNTDOWN");
             warningHeader.setTextColor(Color.parseColor("#EF4444"));
-            warningHeader.setTextSize(20);
+            warningHeader.setTextSize(16);
             warningHeader.setGravity(Gravity.CENTER);
             warningHeader.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
             container.addView(warningHeader);
 
-            TextView subtitle = new TextView(this);
-            subtitle.setText("Emergency distress sequence will broadcast in");
-            subtitle.setTextColor(Color.parseColor("#94A3B8"));
-            subtitle.setTextSize(14);
-            subtitle.setGravity(Gravity.CENTER);
-            subtitle.setPadding(0, 8, 0, 24);
-            container.addView(subtitle);
-
             TextView countdownView = new TextView(this);
             countdownView.setId(View.generateViewId());
             countdownView.setTag("countdown_text");
-            countdownView.setText("10");
-            countdownView.setTextColor(Color.parseColor("#EF4444"));
-            countdownView.setTextSize(72);
+            countdownView.setText(String.valueOf(currentSeconds) + "s");
+            countdownView.setTextColor(Color.parseColor("#F87171"));
+            countdownView.setTextSize(42);
             countdownView.setGravity(Gravity.CENTER);
-            countdownView.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            countdownView.setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD);
             container.addView(countdownView);
 
-            Button cancelBtn = new Button(this);
-            cancelBtn.setText("CANCEL / DISARM");
-            cancelBtn.setTextColor(Color.WHITE);
-            cancelBtn.setBackgroundColor(Color.parseColor("#1E293B"));
-            cancelBtn.setPadding(24, 16, 24, 16);
-            cancelBtn.setOnClickListener(v -> cancelPanicSequence());
-            container.addView(cancelBtn);
+            Button pinBtn = new Button(this);
+            pinBtn.setText("ENTER PIN TO DISARM");
+            pinBtn.setTextColor(Color.WHITE);
+            pinBtn.setBackgroundColor(Color.parseColor("#991B1B"));
+            pinBtn.setPadding(28, 16, 28, 16);
+            // NEVER cancel without PIN — always open the PIN-gated lock-screen activity
+            pinBtn.setOnClickListener(v -> launchForcedCountdownActivity());
+            container.addView(pinBtn);
 
             WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                     WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                             ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
                             : WindowManager.LayoutParams.TYPE_PHONE,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
-                            WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED |
-                            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON |
-                            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+                            | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                            | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                     PixelFormat.TRANSLUCENT
             );
-            params.gravity = Gravity.CENTER;
+            params.gravity = Gravity.TOP;
 
             overlayView = container;
             windowManager.addView(overlayView, params);
@@ -325,7 +367,7 @@ public class PanicService extends Service {
         if (overlayView != null) {
             TextView cd = overlayView.findViewWithTag("countdown_text");
             if (cd != null) {
-                cd.setText(String.valueOf(seconds));
+                cd.setText(String.valueOf(seconds) + "s");
             }
         }
     }
@@ -358,39 +400,49 @@ public class PanicService extends Service {
         }
     }
 
-    private Notification buildNotification(String title, String message) {
-        Intent cancelIntent = new Intent(this, PanicService.class);
-        cancelIntent.setAction(ACTION_CANCEL_PANIC);
+    private Notification buildNotification(String title, String message, boolean fullScreenLockCountdown) {
         int pFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                 ? PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
                 : PendingIntent.FLAG_UPDATE_CURRENT;
-        PendingIntent cancelPending = PendingIntent.getService(this, 1, cancelIntent, pFlags);
+
+        Intent pinActivityIntent = new Intent(this, PanicCountdownActivity.class);
+        pinActivityIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+        );
+        PendingIntent pinActivityPending = PendingIntent.getActivity(this, 9912, pinActivityIntent, pFlags);
 
         Intent openAppIntent = getPackageManager().getLaunchIntentForPackage(getPackageName());
         PendingIntent openPending = openAppIntent != null
                 ? PendingIntent.getActivity(this, 0, openAppIntent, pFlags)
-                : null;
+                : pinActivityPending;
 
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setSmallIcon(R.drawable.ic_stat_safetylink)
+                .setLargeIcon(android.graphics.BitmapFactory.decodeResource(getResources(), R.mipmap.ic_launcher))
+                .setColor(0xFFDC2626)
                 .setContentTitle(title)
                 .setContentText(message)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC);
+                .setOnlyAlertOnce(!fullScreenLockCountdown)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setContentIntent(fullScreenLockCountdown ? pinActivityPending : openPending);
 
-        if (openPending != null) {
-            builder.setContentIntent(openPending);
+        if (fullScreenLockCountdown) {
+            // Forces countdown + PIN screen over lock screen and any foreground app on Android 10-15
+            builder.setFullScreenIntent(pinActivityPending, true);
+            builder.addAction(android.R.drawable.ic_lock_lock, "ENTER PIN TO DISARM", pinActivityPending);
         }
-        builder.addAction(android.R.drawable.ic_delete, "DISARM SOS", cancelPending);
         return builder.build();
     }
 
-    private void updateNotification(String title, String message) {
+    private void updateNotification(String title, String message, boolean fullScreenLockCountdown) {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
-            nm.notify(NOTIFICATION_ID, buildNotification(title, message));
+            nm.notify(NOTIFICATION_ID, buildNotification(title, message, fullScreenLockCountdown));
         }
     }
 

@@ -1,5 +1,5 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
-import { initializeFirestore, memoryLocalCache, doc, getDocFromServer } from "firebase/firestore";
+import { getFirestore, doc, getDocFromServer } from "firebase/firestore";
 import { getAuth, GoogleAuthProvider } from "firebase/auth";
 import firebaseConfig from "../../firebase-applet-config.json";
 
@@ -15,12 +15,8 @@ const app = !getApps().length
     })
   : getApp();
 
-export const db = initializeFirestore(
+export const db = getFirestore(
   app,
-  {
-    experimentalForceLongPolling: true,
-    localCache: memoryLocalCache(),
-  },
   (firebaseConfig as any).firestoreDatabaseId || "(default)"
 );
 

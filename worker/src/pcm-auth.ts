@@ -19,12 +19,23 @@ export function parseSignature(header: string | null | undefined): string {
   return String(header || '').trim().replace(/^sha256=/i, '').trim().toLowerCase();
 }
 
-/** True only when the signature matches the raw body under one of the configured secrets. */
-export async function verifyForwarderSignature(raw: string, header: string | null | undefined, secrets: (string | undefined)[]): Promise<boolean> {
+/**
+ * True only when the signature matches under one of the configured secrets.
+ * Supports both SMS Forwarder (`HMAC-SHA256(secret, raw)`) and native Android
+ * SMS Gateway (`HMAC-SHA256(signing_key, raw + X-Timestamp)`).
+ */
+export async function verifyForwarderSignature(
+  raw: string,
+  header: string | null | undefined,
+  secrets: (string | undefined)[],
+  timestampHeader?: string | null
+): Promise<boolean> {
   const given = parseSignature(header);
   if (!given || !/^[0-9a-f]{64}$/.test(given)) return false;
+  const ts = String(timestampHeader || '').trim();
   for (const s of secrets.map(x => (x || '').trim()).filter(Boolean)) {
     if (safeEq(given, await hexHmac(s, raw))) return true;
+    if (ts && safeEq(given, await hexHmac(s, raw + ts))) return true;
   }
   return false;
 }

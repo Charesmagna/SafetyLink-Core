@@ -1,16 +1,17 @@
 import { create } from 'zustand';
 import { Capacitor } from '@capacitor/core';
 import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { signInWithEmailAndPassword, createUserWithEmailAndPassword, GoogleAuthProvider, signInWithPopup } from 'firebase/auth';
+import { signInWithEmailAndPassword, createUserWithEmailAndPassword, GoogleAuthProvider, signInWithPopup, signInWithCredential, signOut } from 'firebase/auth';
 import { doc, setDoc, getDoc, updateDoc, deleteDoc, serverTimestamp, collection, onSnapshot, query, where } from 'firebase/firestore';
-import { Contact, PanicEvent, MeshNode, BleDevice, AuditLog, UserProfile, Organization, CustomTool, DispatchLogEntry, NotificationPanelLogEntry, DispatchSettings, PlatformIntegration, ClientDatabaseRecord, CameraDevice, CameraLocalCredentials, CameraEvidenceSnapshot } from '../types';
+import { Contact, PanicEvent, MeshNode, BleDevice, AuditLog, UserProfile, Organization, CustomTool, DispatchLogEntry, NotificationPanelLogEntry, DispatchSettings, PlatformIntegration, ClientDatabaseRecord, CameraDevice, CameraLocalCredentials, CameraEvidenceSnapshot, DisplaySettings, CommunitySafetyReport, DangerZone } from '../types';
 import { scanForNearbyDevices, stopScan, discoverAndBindTrigger, subscribeToKnownTrigger, disconnectDevice, DiscoveredDevice } from '../services/BleService';
 import { LocalNotificationService } from '../services/LocalNotificationService';
 import { NativeDispatchService, SimCardInfo } from '../services/NativeDispatchService';
 import { firePleaseCallMe, postPanicLocation } from '../services/pcmTrigger';
-const pushIncidentTelemetry = async (..._args: any[]) => true;
+import { pushIncidentTelemetry as sendThingsBoardTelemetry } from '../services/ThingsBoardService';
 
 import { UpdateInfo } from '../services/UpdateService';
+import { generateOrganizationCode } from './orgCode';
 export type { UpdateInfo, SimCardInfo };
 
 interface AppState {
@@ -18,6 +19,15 @@ interface AppState {
   setTrialEnabled: (enabled: boolean) => void;
   globalTheme: 'dark' | 'light';
   setGlobalTheme: (theme: 'dark' | 'light') => void;
+  displaySettings: DisplaySettings;
+  setDisplaySettings: (patch: Partial<DisplaySettings>) => void;
+  communityReports: CommunitySafetyReport[];
+  setCommunityReports: (reports: CommunitySafetyReport[]) => void;
+  addCommunityReport: (report: Omit<CommunitySafetyReport, 'id' | 'timestamp' | 'verifications'>) => CommunitySafetyReport;
+  verifyCommunityReport: (id: string) => void;
+  resolveCommunityReport: (id: string) => void;
+  dangerZones: DangerZone[];
+  setDangerZones: (zones: DangerZone[]) => void;
   updateInfo: UpdateInfo | null;
   setUpdateInfo: (info: UpdateInfo | null) => void;
   checkAppUpdates: () => Promise<void>;
@@ -102,8 +112,35 @@ interface AppState {
   isAppMinimized: boolean;
   showLizzyPopup: boolean;
   setShowLizzyPopup: (show: boolean) => void;
+  aiCheckInScheduledAt: number | null;
+  scheduleAiCheckIn: (delayMinutesOverride?: number) => void;
+  cancelAiCheckIn: () => void;
   isLizzyOpen: boolean;
   setIsLizzyOpen: (open: boolean) => void;
+  lizzyInitialTab: 'chat' | 'voice';
+  postEmergencyPrompt: { incidentId: string; summary: string; timestamp: number } | null;
+  openLizzyCompanion: (tab?: 'chat' | 'voice', incidentContext?: { incidentId: string; summary: string }) => void;
+  dismissPostEmergencyPrompt: () => void;
+  incomingEmergencyRing: {
+    id: string;
+    callerName: string;
+    callerNumber: string;
+    location: string;
+    lat?: number;
+    lng?: number;
+    timestamp: number;
+    source: string;
+  } | null;
+  triggerIncomingEmergencyRing: (payload: {
+    id?: string;
+    callerName: string;
+    callerNumber?: string;
+    location?: string;
+    lat?: number;
+    lng?: number;
+    source?: string;
+  }) => void;
+  dismissIncomingEmergencyRing: () => void;
   setMinimized: (value: boolean) => void;
 
   // System Permissions for Android/iOS Compatibility
@@ -127,6 +164,7 @@ interface AppState {
   currentOrg: Organization | null;
   superAdminActive: boolean;
   token: string | null;
+  localAdminToken: string | null;
   customTools: CustomTool[];
 
   // Actions
@@ -214,13 +252,15 @@ interface AppState {
   demoMode: boolean;
   toggleDemoMode: () => void;
 
-  // Floating Panic Widget states
+  // Floating Panic Widget & Kleva Floating Icon states
   isFloatingWidgetDeployed: boolean;
   isSurvivalMode: boolean;
   setSurvivalMode: (state: boolean) => void;
   floatingWidgetSize: number;
   setFloatingWidgetDeployed: (value: boolean) => void;
   setFloatingWidgetSize: (value: number) => void;
+  showKlevaFloatingIcon: boolean;
+  setShowKlevaFloatingIcon: (value: boolean) => void;
 
   // Commerce & Quotes state
   commerceModalOpen: boolean;
@@ -257,9 +297,12 @@ interface AppState {
   onlySystemSms: boolean;
   setOnlySystemSms: (value: boolean) => void;
   renameBleDevice: (macAddress: string, newFriendlyName: string) => void;
-  requestJoinOrganization: (userId: string, orgCode: string, selectedRole: string) => { success: boolean; error?: string };
-  approvePendingUser: (userId: string, requestId?: string) => void;
-  rejectPendingUser: (userId: string, requestId?: string) => void;
+  requestJoinOrganization: (userId: string, orgCode: string, selectedRole: string) => Promise<{ success: boolean; error?: string; orgName?: string }>;
+  approvePendingUser: (userId: string, requestId?: string) => Promise<void>;
+  rejectPendingUser: (userId: string, requestId?: string) => Promise<void>;
+  disconnectFromOrganization: (userId?: string) => Promise<void>;
+  disconnectOrgMember: (userId: string) => Promise<void>;
+  setOrgMemberStatus: (userId: string, action: 'ACTIVATE' | 'SUSPEND' | 'DEACTIVATE') => Promise<void>;
 
   // Native Dispatch Logs
   dispatchLogs: DispatchLogEntry[];
@@ -290,6 +333,7 @@ interface AppState {
   setAutoRefreshUsersEnabled: (enabled: boolean) => void;
   setAutoRefreshIntervalSeconds: (seconds: number) => void;
   refreshClientDatabase: () => Promise<void>;
+  restoreCustomerDatabase: () => Promise<{ ok: boolean; totalCount: number; addedCount: number; sources?: Record<string, number> }>;
   exportToGoogleDrive: () => Promise<{ success: boolean; fileId?: string; fileUrl?: string; error?: string }>;
 
   // Configurable BLE / iTAG Button Triggers
@@ -306,11 +350,29 @@ interface AppState {
   loadSimCards: () => Promise<void>;
 }
 
+export type BleButtonAction =
+  | 'PANIC'
+  | 'INSTANT_PANIC'
+  | 'SILENT_PANIC'
+  | 'CHECK_IN_SAFE'
+  | 'SHARE_GPS_PING'
+  | 'SAFETY_TIMEOUT'
+  | 'FIND_PHONE'
+  | 'VOICE_LIZZY'
+  | 'SIREN_ONLY'
+  | 'CANCEL'
+  | 'DISABLED'
+  | 'NONE';
+
 export interface BleButtonConfig {
-  singlePressAction: 'PANIC' | 'SILENT_PANIC' | 'DISABLED';
+  singlePressAction: BleButtonAction;
   cancelDuringCountdown: boolean;
-  doublePressAction: 'NONE' | 'FIND_PHONE' | 'CANCEL' | 'SAFETY_TIMEOUT';
-  triplePressAction: 'SAFETY_TIMEOUT' | 'FIND_PHONE' | 'PANIC' | 'DISABLED';
+  doublePressAction: BleButtonAction;
+  triplePressAction: BleButtonAction;
+  quadPressAction?: BleButtonAction;
+  longPressAction?: BleButtonAction;
+  multiPressWindowMs?: number;
+  countdownOverrideSec?: number;
   safetyTimeoutMinutes: number;
   hapticFeedback: boolean;
 }
@@ -320,6 +382,10 @@ export const DEFAULT_BLE_BUTTON_CONFIG: BleButtonConfig = {
   cancelDuringCountdown: true,
   doublePressAction: 'FIND_PHONE',
   triplePressAction: 'SAFETY_TIMEOUT',
+  quadPressAction: 'VOICE_LIZZY',
+  longPressAction: 'SILENT_PANIC',
+  multiPressWindowMs: 550,
+  countdownOverrideSec: 10,
   safetyTimeoutMinutes: 15,
   hapticFeedback: true,
 };
@@ -420,10 +486,19 @@ const DEFAULT_DISPATCH_SETTINGS: DispatchSettings = {
   countdownOverlayEnabled: true,
   dispatchPreset: 'VIP_TWILIO_CLOUD',
   mapProvider: 'GOOGLE_MAPS',
-  ussdEnabled: false,
+  ussdEnabled: true,
   carrierPreset: 'AUTO',
   customUssdPattern: '*140*{NUMBER}#',
-  pcmGatewayNumber: '0816738186'
+  pcmGatewayNumber: '0816738186',
+  preferFcmOnline: true,
+  pcmCooldownMinutes: 5,
+  offlineUssdMode: 'RAIN_PCM',
+  reverseChargePrefix: '127',
+  aiCheckInEnabled: true,
+  aiCheckInDelayMinutes: 5,
+  aiCheckInAutoSpeak: true,
+  aiCheckInResponseTimeoutSec: 45,
+  aiSafetyWord: 'all clear',
 };
 
 
@@ -586,6 +661,7 @@ async function fetchBackendApi(
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   const candidates = getBackendCandidates(customUrl);
   let lastError: unknown = null;
+  let lastServerFailure: { response: Response; baseUrl: string } | null = null;
 
   for (const base of candidates) {
     const url = `${base}${normalizedPath}`;
@@ -598,8 +674,9 @@ async function fetchBackendApi(
       });
       if (timeoutId) clearTimeout(timeoutId);
 
-      // On local static preview or edge miss (404/502/503 on relative origin), keep trying live workers
-      if ((response.status === 404 || response.status === 502 || response.status === 503) && base === '') {
+      // Fail over to next backend candidate on local 404 or transient upstream 502/503/504
+      if ((response.status === 404 && base === '') || response.status === 502 || response.status === 503 || response.status === 504) {
+        lastServerFailure = { response, baseUrl: base };
         continue;
       }
       return { response, baseUrl: base };
@@ -607,6 +684,7 @@ async function fetchBackendApi(
       lastError = err;
     }
   }
+  if (lastServerFailure) return lastServerFailure;
   throw lastError instanceof Error ? lastError : new Error('No connection to the SafetyLink server');
 }
 
@@ -646,7 +724,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   initMeshSync: () => {
     let unsubscribe: any = null;
     const state = get();
-    if (state.firestoreSync && state.currentUser) {
+    if (state.firestoreSync && state.currentUser && auth.currentUser) {
       const q = query(collection(db, 'users'), where('orgCode', '==', state.currentUser.orgCode || ''));
       unsubscribe = onSnapshot(q, (snapshot) => {
          const nodes: any[] = [];
@@ -689,38 +767,126 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   demoMode: isDemoModeInitially,
   globalTheme: (() => {
-    const t = getStoredJSON<'dark' | 'light'>('sl_global_theme', 'dark');
+    const savedDisplay = getStoredJSON<Partial<DisplaySettings>>('sl_display_settings', {});
+    const rawTheme = savedDisplay.themeMode || getStoredJSON<'dark' | 'light' | 'system'>('sl_global_theme', 'dark');
+    const prefersDark = typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    const resolved: 'dark' | 'light' = rawTheme === 'system' ? (prefersDark ? 'dark' : 'light') : (rawTheme === 'light' ? 'light' : 'dark');
     if (typeof document !== 'undefined') {
       try {
-        if (document.documentElement && document.documentElement.classList) {
-          document.documentElement.classList.toggle('theme-light', t === 'light');
-          document.documentElement.classList.toggle('dark', t === 'dark');
-        }
-        if (document.body && document.body.classList) {
-          document.body.classList.toggle('theme-light', t === 'light');
-        }
-      } catch (e) {
-        console.warn('Theme init non-fatal warning:', e);
-      }
+        document.documentElement.classList.toggle('theme-light', resolved === 'light');
+        document.documentElement.classList.toggle('dark', resolved === 'dark');
+        document.documentElement.setAttribute('data-theme', resolved);
+        document.body?.classList.toggle('theme-light', resolved === 'light');
+        document.body?.classList.toggle('dark', resolved === 'dark');
+      } catch {}
     }
-    return t;
+    return resolved;
   })(),
-  setGlobalTheme: (theme: 'dark' | 'light') => {
-    set({ globalTheme: theme });
-    setStoredJSON('sl_global_theme', theme);
+  displaySettings: (() => {
+    const defaults: DisplaySettings = {
+      themeMode: getStoredJSON<'dark' | 'light'>('sl_global_theme', 'dark'),
+      textScale: 1,
+      screenFit: 'auto',
+      highContrast: false,
+      reducedMotion: false,
+      oneHandedReach: false,
+      dangerZoneAlerts: true,
+      dangerZoneRadiusKm: 3,
+      hotspotAlertSound: true,
+    };
+    const merged: DisplaySettings = { ...defaults, ...getStoredJSON<Partial<DisplaySettings>>('sl_display_settings', {}) };
     if (typeof document !== 'undefined') {
       try {
-        if (document.documentElement && document.documentElement.classList) {
-          document.documentElement.classList.toggle('theme-light', theme === 'light');
-          document.documentElement.classList.toggle('dark', theme === 'dark');
-        }
-        if (document.body && document.body.classList) {
-          document.body.classList.toggle('theme-light', theme === 'light');
-        }
-      } catch (e) {
-        console.warn('Theme toggle warning:', e);
-      }
+        const root = document.documentElement;
+        root.style.setProperty('--sl-font-scale', String(merged.textScale || 1));
+        const autoCompact = typeof window !== 'undefined' && (window.innerWidth <= 375 || window.innerHeight <= 680);
+        const density = merged.screenFit === 'auto' ? (autoCompact ? 'compact' : 'standard') : merged.screenFit;
+        root.setAttribute('data-density', density);
+        root.classList.toggle('sl-high-contrast', Boolean(merged.highContrast));
+        root.classList.toggle('sl-reduced-motion', Boolean(merged.reducedMotion));
+      } catch {}
     }
+    return merged;
+  })(),
+  setDisplaySettings: (patch: Partial<DisplaySettings>) => {
+    const next: DisplaySettings = { ...get().displaySettings, ...patch };
+    const prefersDark = typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    const resolvedTheme: 'dark' | 'light' =
+      next.themeMode === 'system' ? (prefersDark ? 'dark' : 'light') : (next.themeMode === 'light' ? 'light' : 'dark');
+
+    set({ displaySettings: next, globalTheme: resolvedTheme });
+    setStoredJSON('sl_display_settings', next);
+    setStoredJSON('sl_global_theme', resolvedTheme);
+    try { localStorage.setItem('sl_theme_mode', next.themeMode); } catch {}
+
+    if (typeof document !== 'undefined') {
+      try {
+        const root = document.documentElement;
+        root.classList.toggle('theme-light', resolvedTheme === 'light');
+        root.classList.toggle('dark', resolvedTheme === 'dark');
+        root.setAttribute('data-theme', resolvedTheme);
+        document.body?.classList.toggle('theme-light', resolvedTheme === 'light');
+        document.body?.classList.toggle('dark', resolvedTheme === 'dark');
+        root.style.setProperty('--sl-font-scale', String(next.textScale || 1));
+        const autoCompact = typeof window !== 'undefined' && (window.innerWidth <= 375 || window.innerHeight <= 680);
+        const density = next.screenFit === 'auto' ? (autoCompact ? 'compact' : 'standard') : next.screenFit;
+        root.setAttribute('data-density', density);
+        root.classList.toggle('sl-high-contrast', Boolean(next.highContrast));
+        root.classList.toggle('sl-reduced-motion', Boolean(next.reducedMotion));
+        const metaTheme = document.querySelector('meta[name="theme-color"]');
+        if (metaTheme) metaTheme.setAttribute('content', resolvedTheme === 'dark' ? '#071124' : '#ffffff');
+      } catch {}
+    }
+  },
+  setGlobalTheme: (theme: 'dark' | 'light') => {
+    get().setDisplaySettings({ themeMode: theme });
+  },
+  communityReports: getStoredJSON<CommunitySafetyReport[]>('sl_community_reports', []).filter(
+    (r) => r && typeof r.id === 'string' && !r.id.startsWith('rep-jhb-')
+  ),
+  setCommunityReports: (reports: CommunitySafetyReport[]) => {
+    const cleaned = (reports || []).filter((r) => r && !r.id.startsWith('rep-jhb-')).slice(0, 100);
+    setStoredJSON('sl_community_reports', cleaned);
+    set({ communityReports: cleaned });
+  },
+  addCommunityReport: (report) => {
+    const created: CommunitySafetyReport = {
+      ...report,
+      id: `rep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: Date.now(),
+      verifications: 1,
+      verifiedByMe: true,
+    };
+    set((state) => {
+      const next = [created, ...state.communityReports].slice(0, 100);
+      setStoredJSON('sl_community_reports', next);
+      return { communityReports: next };
+    });
+    return created;
+  },
+  verifyCommunityReport: (id: string) => {
+    set((state) => {
+      const next = state.communityReports.map((r) =>
+        r.id === id && !r.verifiedByMe
+          ? { ...r, verifications: (r.verifications || 0) + 1, verifiedByMe: true }
+          : r
+      );
+      setStoredJSON('sl_community_reports', next);
+      return { communityReports: next };
+    });
+  },
+  resolveCommunityReport: (id: string) => {
+    set((state) => {
+      const next = state.communityReports.map((r) =>
+        r.id === id ? { ...r, status: 'RESOLVED' as const } : r
+      );
+      setStoredJSON('sl_community_reports', next);
+      return { communityReports: next };
+    });
+  },
+  dangerZones: [],
+  setDangerZones: (zones: DangerZone[]) => {
+    set({ dangerZones: Array.isArray(zones) ? zones : [] });
   },
   contacts: getStoredJSON<Contact[]>('sl_contacts', DEFAULT_CONTACTS),
   panicEvents: getStoredJSON<PanicEvent[]>('sl_panic_events', []),
@@ -731,7 +897,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   meshNodes: getStoredJSON<MeshNode[]>('sl_mesh_nodes', DEFAULT_MESH_NODES),
   bleDevices: getStoredJSON<BleDevice[]>('sl_ble_devices', DEFAULT_BLE_DEVICES),
   discoveredDevices: [],
-  thingsBoardToken: getStoredJSON<string>('sl_thingsboard_token', import.meta.env.VITE_THINGSBOARD_TOKEN ?? ''),
+  thingsBoardToken: (() => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.removeItem('sl_thingsboard_token');
+      }
+    } catch {}
+    return '';
+  })(),
   customBackendUrl: (() => {
     const stored = getStoredJSON<string>('sl_custom_backend_url', '');
     const cleaned = sanitizeBackendUrl(stored);
@@ -863,26 +1036,94 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().addToast(`⏱️ Safety Walk Timeout extended by +${extraMinutes} minutes`, 'info');
   },
   attemptCancelSOS: (pin: string) => {
-    if (get().userPin === pin) {
-      set({ activeSOSState: 'IDLE' });
-      get().addAuditLog('SYSTEM', 'INFO', 'SOS Cancelled', 'SOS cancelled securely.');
+    const cleanPin = (pin || '').trim();
+    const configuredSafe = (get().userPin || '').trim();
+    const effectiveSafePin = configuredSafe.length >= 4 ? configuredSafe : '0000';
+    const configuredDuress = (get().duressPin || '').trim();
+
+    if (cleanPin === effectiveSafePin) {
+      set({ activeSOSState: 'IDLE', panicCountdown: null });
+      if (Capacitor.isNativePlatform()) {
+        NativeDispatchService.cancelNativeEmergency().catch(console.error);
+      }
+      get().addAuditLog('SYSTEM', 'INFO', 'SOS Cancelled', 'SOS disarmed securely with verified Safe PIN.');
       return true;
     }
-    if (get().duressPin && get().duressPin === pin) {
-      // Duress: pretend to cancel, but keep it active silently
-      get().addAuditLog('SYSTEM', 'SEVERE', 'DURESS PIN ENTERED', 'Pretending to cancel SOS, but keeping dispatch active.');
+
+    if (configuredDuress.length >= 4 && cleanPin === configuredDuress) {
+      // Covert Duress Trap: clear visible countdown/banner so coercive actor sees a disarmed screen,
+      // while silently escalating covert emergency dispatch to native Android + backend!
+      set({ activeSOSState: 'IDLE', panicCountdown: null });
+      get().addAuditLog(
+        'SECURITY',
+        'SEVERE',
+        'DURESS PIN ENTERED',
+        'Visually disarmed for coercive actor while silently dispatching covert emergency alert.'
+      );
+
+      const user = get().currentUser;
+      const coords = get().userLocation || { lat: 0, lng: 0 };
+      const primaryContact = (get().contacts || []).find((c: any) => c.priority === 1) || (get().contacts || [])[0];
+      const effectivePrimaryPhone = primaryContact?.phone || user?.phone || '';
+      const effectiveTargetOrg = user?.orgCode || get().currentOrg?.id || get().currentOrg?.orgCode || 'INDIVIDUAL';
+      const incidentId = `DURESS-${Date.now()}`;
+
+      if (Capacitor.isNativePlatform()) {
+        NativeDispatchService.triggerNativeDuressDispatch().catch(() => {});
+      }
+
+      // Fire silent backend alert without showing red SOS screen or toast
+      fetchBackendApi(
+        '/api/panic',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            incidentId,
+            userId: user?.id || 'USER-LIVE',
+            org_code: effectiveTargetOrg,
+            orgId: effectiveTargetOrg,
+            latitude: coords.lat,
+            longitude: coords.lng,
+            phone: user?.phone || effectivePrimaryPhone,
+            callerName: user?.fullName || user?.username || 'SafetyLink User',
+            callerNumber: user?.phone || effectivePrimaryPhone,
+            emergencyContacts: (get().contacts || []).map((c: any) => ({
+              name: c.name || c.label,
+              phone: c.phone,
+              whatsapp: c.channelType === 'WHATSAPP' || c.hasWhatsApp ? c.phone : '',
+            })),
+            description: '[DURESS COVERT ALERT] User entered Duress PIN under coercion — silent dispatch required.',
+            isDrill: false,
+            isDemo: Boolean(get().demoMode || user?.isDemo),
+            canUseAdminTwilio: true,
+            preferFcmOnline: Boolean(get().dispatchSettings.preferFcmOnline),
+            smsCooldownMinutes:
+              typeof get().dispatchSettings.pcmCooldownMinutes === 'number'
+                ? get().dispatchSettings.pcmCooldownMinutes
+                : 5,
+          }),
+        },
+        get().customBackendUrl
+      ).catch(() => {});
+
       return true;
     }
+
     return false;
   },
   setUserPin: (pin: string) => {
-    set({ userPin: pin });
-    localStorage.setItem('sl_user_pin', JSON.stringify(pin));
+    const clean = pin.replace(/\D/g, '').slice(0, 4);
+    set({ userPin: clean });
+    localStorage.setItem('sl_user_pin', JSON.stringify(clean));
+    NativeDispatchService.syncSecurityPinsToNative(clean, get().duressPin || '').catch(() => {});
     import('../services/ProfileSync').then(({ syncProfile }) => syncProfile()).catch(() => {});
   },
   setDuressPin: (pin: string) => {
-    set({ duressPin: pin });
-    localStorage.setItem('sl_duress_pin', JSON.stringify(pin));
+    const clean = pin.replace(/\D/g, '').slice(0, 4);
+    set({ duressPin: clean });
+    localStorage.setItem('sl_duress_pin', JSON.stringify(clean));
+    NativeDispatchService.syncSecurityPinsToNative(get().userPin || '', clean).catch(() => {});
     import('../services/ProfileSync').then(({ syncProfile }) => syncProfile()).catch(() => {});
   },
   setMedicalPassport: (data) => {
@@ -900,8 +1141,60 @@ export const useAppStore = create<AppState>((set, get) => ({
   isAppMinimized: false,
   showLizzyPopup: false,
   setShowLizzyPopup: (show) => set({ showLizzyPopup: show }),
+  aiCheckInScheduledAt: null,
+  cancelAiCheckIn: () => {
+    if (typeof window !== 'undefined' && (window as any).__SL_CHECKIN_TIMER__) {
+      clearTimeout((window as any).__SL_CHECKIN_TIMER__);
+      (window as any).__SL_CHECKIN_TIMER__ = null;
+    }
+    set({ aiCheckInScheduledAt: null });
+  },
+  scheduleAiCheckIn: (delayMinutesOverride?: number) => {
+    const cfg = get().dispatchSettings;
+    if (cfg.aiCheckInEnabled === false && delayMinutesOverride === undefined) {
+      get().cancelAiCheckIn();
+      return;
+    }
+    const mins = Math.max(
+      1,
+      Math.min(60, Number(delayMinutesOverride ?? cfg.aiCheckInDelayMinutes ?? 5) || 5)
+    );
+    const delayMs = mins * 60 * 1000;
+    if (typeof window !== 'undefined') {
+      if ((window as any).__SL_CHECKIN_TIMER__) {
+        clearTimeout((window as any).__SL_CHECKIN_TIMER__);
+      }
+      const scheduledAt = Date.now() + delayMs;
+      set({ aiCheckInScheduledAt: scheduledAt });
+      (window as any).__SL_CHECKIN_TIMER__ = setTimeout(() => {
+        (window as any).__SL_CHECKIN_TIMER__ = null;
+        const cur = get();
+        set({ aiCheckInScheduledAt: null });
+        if (cur.dispatchSettings.aiCheckInEnabled !== false || delayMinutesOverride !== undefined) {
+          cur.setShowLizzyPopup(true);
+          cur.addAuditLog(
+            'SYSTEM',
+            'INFO',
+            `Kleva AI ${mins}-Minute Welfare Check-In Triggered`,
+            'Initiating hands-free voice welfare check ("Are you okay?").'
+          );
+        }
+      }, delayMs);
+    }
+  },
   isLizzyOpen: false,
   setIsLizzyOpen: (open) => set({ isLizzyOpen: open }),
+  lizzyInitialTab: 'chat',
+  postEmergencyPrompt: null,
+  openLizzyCompanion: (tab = 'chat', incidentContext) =>
+    set((state) => ({
+      isLizzyOpen: true,
+      lizzyInitialTab: tab,
+      postEmergencyPrompt: incidentContext
+        ? { incidentId: incidentContext.incidentId, summary: incidentContext.summary, timestamp: Date.now() }
+        : state.postEmergencyPrompt,
+    })),
+  dismissPostEmergencyPrompt: () => set({ postEmergencyPrompt: null }),
   setMinimized: (value: boolean) => {
     set({ isAppMinimized: value });
     get().addAuditLog(
@@ -1028,12 +1321,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ isTrialEnabled: enabled });
   },
   token: getStoredJSON<string | null>('sl_jwt_token', null),
+  localAdminToken: null,
   customTools: getStoredJSON<CustomTool[]>('sl_custom_tools', []),
   cameras: getStoredJSON<CameraDevice[]>('sl_hikvision_cameras', []),
   cameraEvidenceSnapshots: getStoredJSON<CameraEvidenceSnapshot[]>('sl_hikvision_snapshots', []),
 
-  // Floating widget states
-  isFloatingWidgetDeployed: getStoredJSON<boolean>('sl_floating_widget_deployed', true),
+  // Floating widget & Kleva floating icon states (SOS off by default until user opts in)
+  isFloatingWidgetDeployed: getStoredJSON<boolean>('sl_floating_widget_deployed', false),
   isSurvivalMode: false,
   setSurvivalMode: (state) => set({ isSurvivalMode: state }),
   floatingWidgetSize: getStoredJSON<number>('sl_floating_widget_size', 64),
@@ -1044,6 +1338,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   setFloatingWidgetSize: (value) => {
     set({ floatingWidgetSize: value });
     setStoredJSON('sl_floating_widget_size', value);
+  },
+  showKlevaFloatingIcon: getStoredJSON<boolean>('sl_show_kleva_floating_icon', true),
+  setShowKlevaFloatingIcon: (value) => {
+    set({ showKlevaFloatingIcon: value });
+    setStoredJSON('sl_show_kleva_floating_icon', value);
   },
 
   // Commerce & Quotes state
@@ -1096,8 +1395,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().addAuditLog('SECURITY', 'INFO', 'Confidential Vault Password set/updated', 'PBKDF2 verifier stored; raw password never persisted.');
   },
   setSosCountdownDuration: (val) => {
-    set({ sosCountdownDuration: val });
-    setStoredJSON('sl_sos_countdown_duration', val);
+    const clamped = Math.max(0, Math.min(30, Math.round(Number(val) || 0)));
+    set({ sosCountdownDuration: clamped });
+    setStoredJSON('sl_sos_countdown_duration', clamped);
+    NativeDispatchService.saveNativeProfile({ sosCountdownSeconds: clamped }).catch(() => {});
   },
   setSosSoundSetup: (val) => {
     set({ sosSoundSetup: val });
@@ -1148,11 +1449,48 @@ export const useAppStore = create<AppState>((set, get) => ({
     setStoredJSON('sl_ble_devices', updatedDevices);
     get().addAuditLog('BLE', 'INFO', `iTag Renamed`, `Device ${macAddress} friendly name updated to "${newFriendlyName}"`);
   },
-  requestJoinOrganization: (userId, orgCode, selectedRole) => {
+  requestJoinOrganization: async (userId, orgCode, selectedRole) => {
     const cleanOrg = orgCode.toUpperCase().trim();
+    if (!cleanOrg) {
+      return { success: false, error: 'Please enter a valid Organization Code.' };
+    }
     const matchedOrg = get().organizations.find(o => o.id.toUpperCase() === cleanOrg);
     const currUser = get().currentUser;
     const targetUser = get().users.find(u => u.id === userId) || currUser;
+    const token = get().token;
+    let resolvedOrgName = matchedOrg?.name || cleanOrg;
+
+    // Persist join request to backend (authoritative server validation + org notification queue)
+    if (token && !get().demoMode) {
+      try {
+        const { response: res } = await fetchBackendApi(`/api/org/${encodeURIComponent(cleanOrg)}/join-requests`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`
+          },
+          body: JSON.stringify({
+            userId,
+            username: targetUser?.username || '',
+            fullName: targetUser?.fullName || '',
+            phone: targetUser?.phone || '',
+            email: targetUser?.email || '',
+            requestedRole: selectedRole
+          })
+        }, get().customBackendUrl);
+        const data = await res.json().catch(() => ({} as any));
+        if (!res.ok) {
+          return {
+            success: false,
+            error: data?.error || `Could not send join request to ${cleanOrg} (${res.status}).`
+          };
+        }
+        if (data?.orgName) resolvedOrgName = String(data.orgName);
+      } catch {
+        // Offline fallback: record locally so user isn't blocked when offline
+      }
+    }
+
     const updatedUsers = get().users.map(u => 
       u.id === userId ? { ...u, pendingOrgCode: cleanOrg, pendingRole: selectedRole as import("../types").UserRole } : u
     );
@@ -1165,30 +1503,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       setStoredJSON('sl_current_user', nextUser);
     }
 
-    // Persist join request to Cloudflare Worker backend (authoritative server approval queue)
-    const token = get().token;
-    if (token && cleanOrg) {
-      fetchBackendApi(`/api/org/${encodeURIComponent(cleanOrg)}/join-requests`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({
-          userId,
-          username: targetUser?.username || '',
-          fullName: targetUser?.fullName || '',
-          phone: targetUser?.phone || '',
-          email: targetUser?.email || '',
-          requestedRole: selectedRole
-        })
-      }, get().customBackendUrl).catch(() => {});
-    }
-
-    get().addAuditLog('SECURITY', 'INFO', 'Join Organization Requested', `User requested to join ${matchedOrg?.name || cleanOrg} (${cleanOrg}) as ${selectedRole}`);
-    return { success: true };
+    get().addAuditLog('SECURITY', 'INFO', 'Join Organization Requested', `User requested to join ${resolvedOrgName} (${cleanOrg}) as ${selectedRole}`);
+    return { success: true, orgName: resolvedOrgName };
   },
-  approvePendingUser: (userId, requestId) => {
+  approvePendingUser: async (userId, requestId) => {
     const userToApprove = get().users.find(u => u.id === userId);
     const orgId = userToApprove?.pendingOrgCode || get().currentOrg?.id || '';
     const approvedRole = userToApprove?.pendingRole || 'Community Member';
@@ -1204,18 +1522,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         set({ currentUser: nextUser });
         setStoredJSON('sl_current_user', nextUser);
       }
-      get().addAuditLog('SECURITY', 'INFO', 'User Join Approved', `User ${userToApprove.fullName} approved into Org ${orgId} as ${approvedRole}`);
+    }
+    if (orgId) {
+      get().addAuditLog('SECURITY', 'INFO', 'User Join Approved', `User ${userToApprove?.fullName || userId} approved into Org ${orgId} as ${approvedRole}`);
     }
     const token = get().token;
     if (token && orgId) {
       const targetReqId = requestId || userId;
-      fetchBackendApi(`/api/org/${encodeURIComponent(orgId)}/join-requests/${encodeURIComponent(targetReqId)}/approve`, {
+      await fetchBackendApi(`/api/org/${encodeURIComponent(orgId)}/join-requests/${encodeURIComponent(targetReqId)}/approve`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${token}` }
       }, get().customBackendUrl).catch(() => {});
     }
   },
-  rejectPendingUser: (userId, requestId) => {
+  rejectPendingUser: async (userId, requestId) => {
     const userToReject = get().users.find(u => u.id === userId);
     const orgId = userToReject?.pendingOrgCode || get().currentOrg?.id || '';
     if (userToReject) {
@@ -1230,16 +1550,83 @@ export const useAppStore = create<AppState>((set, get) => ({
         set({ currentUser: nextUser });
         setStoredJSON('sl_current_user', nextUser);
       }
-      get().addAuditLog('SECURITY', 'WARN', 'User Join Rejected', `User ${userToReject.fullName} was rejected from pending Org join`);
+    }
+    if (orgId) {
+      get().addAuditLog('SECURITY', 'WARN', 'User Join Rejected', `User ${userToReject?.fullName || userId} was rejected from pending Org join`);
     }
     const token = get().token;
     if (token && orgId) {
       const targetReqId = requestId || userId;
-      fetchBackendApi(`/api/org/${encodeURIComponent(orgId)}/join-requests/${encodeURIComponent(targetReqId)}/reject`, {
+      await fetchBackendApi(`/api/org/${encodeURIComponent(orgId)}/join-requests/${encodeURIComponent(targetReqId)}/reject`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${token}` }
       }, get().customBackendUrl).catch(() => {});
     }
+  },
+  disconnectFromOrganization: async (userId) => {
+    const targetId = userId || get().currentUser?.id;
+    if (!targetId) return;
+    const prevOrg = get().currentUser?.orgCode || get().users.find(u => u.id === targetId)?.orgCode || '';
+    const updatedUsers = get().users.map(u =>
+      u.id === targetId ? { ...u, orgCode: '', pendingOrgCode: undefined, pendingRole: undefined } : u
+    );
+    set({ users: updatedUsers });
+    setStoredJSON('sl_users', updatedUsers);
+    const currUser = get().currentUser;
+    if (currUser && currUser.id === targetId) {
+      const nextUser = { ...currUser, orgCode: '', pendingOrgCode: undefined, pendingRole: undefined };
+      set({ currentUser: nextUser });
+      setStoredJSON('sl_current_user', nextUser);
+    }
+    const token = get().token;
+    if (token) {
+      await fetchBackendApi('/api/user/org/disconnect', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: targetId }),
+      }, get().customBackendUrl).catch(() => {});
+    }
+    get().addAuditLog('SECURITY', 'INFO', 'Disconnected From Organization', `User disconnected from ${prevOrg || 'organization'}`);
+  },
+  disconnectOrgMember: async (userId) => {
+    const orgId = get().currentOrg?.id;
+    const updatedUsers = get().users.map(u =>
+      u.id === userId ? { ...u, orgCode: '', pendingOrgCode: undefined, pendingRole: undefined } : u
+    );
+    set({ users: updatedUsers });
+    setStoredJSON('sl_users', updatedUsers);
+    const currUser = get().currentUser;
+    if (currUser && currUser.id === userId) {
+      const nextUser = { ...currUser, orgCode: '', pendingOrgCode: undefined, pendingRole: undefined };
+      set({ currentUser: nextUser });
+      setStoredJSON('sl_current_user', nextUser);
+    }
+    const token = get().token;
+    if (token && orgId) {
+      await fetchBackendApi(`/api/org/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}`, {
+        method: 'DELETE',
+        headers: { 'Authorization': `Bearer ${token}` },
+      }, get().customBackendUrl).catch(() => {});
+    }
+    get().addAuditLog('SECURITY', 'WARN', 'Member Disconnected By Org', `Disconnected member ${userId} from ${orgId || 'org'}`);
+  },
+  setOrgMemberStatus: async (userId, action) => {
+    const orgId = get().currentOrg?.id;
+    const nextStatus = action === 'SUSPEND' ? 'suspended' : action === 'DEACTIVATE' ? 'deactivated' : 'active';
+    const updatedUsers = get().users.map(u =>
+      u.id === userId ? ({ ...u, status: nextStatus, subscriptionStatus: action === 'ACTIVATE' ? 'active' : 'locked' } as any) : u
+    );
+    set({ users: updatedUsers });
+    setStoredJSON('sl_users', updatedUsers);
+    const token = get().token;
+    if (token && orgId) {
+      await fetchBackendApi(`/api/org/${encodeURIComponent(orgId)}/members/${encodeURIComponent(userId)}/status`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action }),
+      }, get().customBackendUrl).catch(() => {});
+    }
+    get().addAuditLog('SECURITY', 'INFO', `Member Status -> ${action}`, `Updated member ${userId} status to ${nextStatus}`);
   },
 
   // Language & Localization Initializer
@@ -1267,7 +1654,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const newUser = {
         ...user,
         id: `USR-${(users.length + 1).toString().padStart(3, '0')}`,
-        createdAt: Date.now(), subscriptionStatus: "trial"
+        createdAt: Date.now(), subscriptionStatus: "active"
       };
       const updatedUsers = [...users, newUser];
       set({ 
@@ -1294,14 +1681,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          username: user.username,
-          fullName: user.fullName || user.username,
-          name: user.fullName || user.username,
-          phone: user.phone || '',
-          email: user.email || '',
-          password: user.password || 'demo123',
+          username: user.username.trim(),
+          fullName: (user.fullName || user.username).trim(),
+          name: (user.fullName || user.username).trim(),
+          phone: (user.phone || '').trim(),
+          email: (user.email || '').trim().toLowerCase(),
+          password: (user.password || '').trim(),
           role: user.role || 'Community Member',
-          org_code: user.orgCode || '',
+          org_code: (user.orgCode || '').trim().toUpperCase(),
           app_version: appVersion,
           device_model: deviceModel,
         })
@@ -1311,8 +1698,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         const data = await regRes.json();
         const createdUser: UserProfile = {
           id: data.user?.id || data.userId || `USR-${Date.now().toString().slice(-6)}`,
-          username: data.user?.username || user.username,
-          fullName: data.user?.fullName || user.fullName || user.username,
+          username: data.user?.username || user.username.trim(),
+          fullName: data.user?.fullName || user.fullName || user.username.trim(),
           phone: data.user?.phone || user.phone || '',
           whatsapp: user.whatsapp || '',
           email: data.user?.email || user.email || '',
@@ -1320,13 +1707,29 @@ export const useAppStore = create<AppState>((set, get) => ({
           orgCode: data.user?.orgCode || data.user?.org_code || user.orgCode || '',
           avatarUrl: user.avatarUrl,
           createdAt: Date.now(),
-          subscriptionStatus: 'trial',
+          subscriptionStatus: 'active',
+          provisionalOffline: false,
           appVersion,
           deviceModel,
           pinCode: user.pinCode,
         } as any;
 
-        const updatedUsers = [...get().users.filter(u => u.username.toLowerCase() !== user.username.toLowerCase()), createdUser];
+        if (data.profileToken) {
+          try { localStorage.setItem('sl_profile_token', String(data.profileToken)); } catch {}
+        }
+
+        // Remove any stale provisional queue record for this username/email
+        const existingQueue = getStoredJSON<any[]>('sl_provisional_registrations', []);
+        const cleanedQueue = existingQueue.filter(
+          (p) =>
+            p.username?.toLowerCase() !== createdUser.username.toLowerCase() &&
+            (!createdUser.email || p.email?.toLowerCase() !== createdUser.email.toLowerCase())
+        );
+        if (cleanedQueue.length !== existingQueue.length) {
+          setStoredJSON('sl_provisional_registrations', cleanedQueue);
+        }
+
+        const updatedUsers = [...get().users.filter(u => u.username.toLowerCase() !== createdUser.username.toLowerCase()), createdUser];
         let nextRemembered = get().rememberedOrgs;
         if (createdUser.orgCode) {
           nextRemembered = rememberOrganizationRecord({ id: createdUser.orgCode, name: createdUser.orgCode });
@@ -1352,20 +1755,24 @@ export const useAppStore = create<AppState>((set, get) => ({
           setStoredJSON('sl_jwt_token', data.token);
           setStoredJSON('sl_current_user', createdUser);
           setStoredJSON('sl_demo_mode', false);
-          import('../services/ProfileSync').then(({ syncProfile }) => syncProfile()).catch(() => {});
+          import('../services/ProfileSync').then(({ syncProfile }) => syncProfile(true)).catch(() => {});
         }
         setStoredJSON('sl_users', updatedUsers);
         const realUsers = getStoredJSON<UserProfile[]>('sl_real_users', []);
-        setStoredJSON('sl_real_users', [...realUsers.filter(u => u.username.toLowerCase() !== user.username.toLowerCase()), createdUser]);
+        setStoredJSON('sl_real_users', [...realUsers.filter(u => u.username.toLowerCase() !== createdUser.username.toLowerCase()), createdUser]);
 
         get().addAuditLog('SECURITY', 'INFO', 'New User Registered (Live Backend)', `Username: ${createdUser.username}`);
         return { success: true };
       } else {
         const errBody = await regRes.json().catch(() => ({}));
-        if (regRes.status === 409 && errBody?.error) {
+        if (regRes.status === 409) {
           serverConflict = true;
-          return { success: false, error: errBody.error };
+          return { success: false, error: errBody?.error || 'Account already exists on server. Please sign in.' };
         }
+        if (regRes.status === 400 || regRes.status === 403) {
+          return { success: false, error: errBody?.error || `Registration rejected (${regRes.status}). Please verify your details.` };
+        }
+        console.warn('Backend /api/register returned server error, queueing provisional offline sync:', regRes.status, errBody);
       }
     } catch (netErr) {
       console.warn('Backend register call unreachable, queueing provisional offline registration:', netErr);
@@ -1388,7 +1795,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       orgCode: user.orgCode || '',
       avatarUrl: user.avatarUrl,
       createdAt: Date.now(),
-      subscriptionStatus: 'trial',
+      subscriptionStatus: 'active',
       provisionalOffline: true,
       appVersion,
       deviceModel,
@@ -1493,12 +1900,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 1. If in demo mode, do local mock registration and auto-login
     if (get().demoMode) {
       const orgs = get().organizations;
-      const isFamily = org.name.toLowerCase().includes('family') || org.name.toLowerCase().includes('home');
-      const prefix = isFamily ? 'SL-FAM' : 'SL-ORG';
-      const existing = orgs.filter(o => o.id.startsWith(prefix));
-      const nextNum = existing.length + 1;
-      const numericId = `${prefix}-${nextNum.toString().padStart(3, '0')}`;
-      const generatedId = (org.id || numericId).trim().toUpperCase();
+      const existingIds = new Set(orgs.map((o) => o.id.toUpperCase()));
+      const candidate = String(org.id || '').trim().toUpperCase();
+      const isLegacyPredictable = /^SL-(ORG|FAM)-\d{3}$/.test(candidate);
+      let generatedId = candidate && !isLegacyPredictable ? candidate : generateOrganizationCode(org.name);
+      for (let i = 0; i < 8 && existingIds.has(generatedId); i++) {
+        generatedId = generateOrganizationCode(org.name);
+      }
 
       const newOrg: Organization = {
         name: org.name,
@@ -1570,7 +1978,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         controlRoomNumber: rawOrg.controlRoomNumber || org.controlRoomNumber || '+27829110000',
         createdAt: rawOrg.createdAt || Date.now(),
         subscriptionStatus: rawOrg.subscriptionStatus || 'trial',
-        approved: rawOrg.approved !== false,
+        approved: true,
         password: (org as any).password
       } as any;
 
@@ -1584,33 +1992,30 @@ export const useAppStore = create<AppState>((set, get) => ({
       setStoredJSON('sl_real_organizations', updatedRealOrgs);
       setStoredJSON('sl_real_orgs', updatedRealOrgs);
 
-      if (newOrg.approved !== false) {
-        set({
-          organizations: updatedOrgs,
-          rememberedOrgs: remembered,
-          currentUser: null,
-          currentOrg: newOrg,
-          superAdminActive: false,
-          demoMode: false,
-          token: sessionToken,
-          profileCreatedSummary: {
-            kind: 'ORG',
-            title: 'Organization Command Deck Ready',
-            fullName: newOrg.name,
-            email: newOrg.contactEmail,
-            role: 'Organization Administrator',
-            orgCode: newOrg.id,
-          }
-        });
-        setStoredJSON('sl_current_user', null);
-        setStoredJSON('sl_current_org', newOrg);
-        setStoredJSON('sl_super_admin', false);
-        setStoredJSON('sl_demo_mode', false);
-        setStoredJSON('sl_jwt_token', sessionToken);
-        import('../services/ProfileSync').then(({ syncProfile }) => syncProfile()).catch(() => {});
-      } else {
-        set({ organizations: updatedOrgs, rememberedOrgs: remembered });
-      }
+      // Immediately log into the newly provisioned Organization Commander Deck
+      set({
+        organizations: updatedOrgs,
+        rememberedOrgs: remembered,
+        currentUser: null,
+        currentOrg: newOrg,
+        superAdminActive: false,
+        demoMode: false,
+        token: sessionToken,
+        profileCreatedSummary: {
+          kind: 'ORG',
+          title: 'Organization Command Deck Ready',
+          fullName: newOrg.name,
+          email: newOrg.contactEmail,
+          role: 'Organization Administrator',
+          orgCode: newOrg.id,
+        }
+      });
+      setStoredJSON('sl_current_user', null);
+      setStoredJSON('sl_current_org', newOrg);
+      setStoredJSON('sl_super_admin', false);
+      setStoredJSON('sl_demo_mode', false);
+      setStoredJSON('sl_jwt_token', sessionToken);
+      import('../services/ProfileSync').then(({ syncProfile }) => syncProfile()).catch(() => {});
 
       get().addAuditLog('SECURITY', 'INFO', `New Organization Provisioned (Live)`, `Name: ${newOrg.name}, Code: ${newOrg.id}`);
       return newOrg;
@@ -1625,25 +2030,94 @@ export const useAppStore = create<AppState>((set, get) => ({
     const rawOrgCode = (orgCode || '').trim();
     const rawPassword = (password || '').trim();
 
-    // Superadmin: always verified against the server when logging in as "safetylink".
-    if (rawUsername.toLowerCase() === 'safetylink') {
+    const compactAdminUser = rawUsername.toLowerCase().replace(/\s+/g, '');
+    const compactAdminOrg = rawOrgCode.toLowerCase().replace(/\s+/g, '');
+    const isSuperAdminAttempt =
+      compactAdminUser === 'safetylink' ||
+      compactAdminUser === 'sl-admin-0000' ||
+      (!compactAdminUser && compactAdminOrg === 'sl-admin-0000');
+
+    // Superadmin: always verified against the server when logging in as "safetylink", "safety link", or "SL-admin-0000".
+    if (isSuperAdminAttempt) {
+      const payload = JSON.stringify({ email: 'safetylink', password: rawPassword });
+      const isPreviewServerHost =
+        !Capacitor.isNativePlatform() &&
+        typeof window !== 'undefined' &&
+        (['localhost', '127.0.0.1'].includes(window.location.hostname) || window.location.hostname.endsWith('.run.app'));
+
+      let lastErrMsg = '';
+      let reachedAnyServer = false;
+
+      // 1. On local / AI Studio preview server, try same-origin Express first.
+      // It verifies against both local config AND live production api.safetylink.online,
+      // returning both the Worker token and a signed local publisher token in one step.
+      if (isPreviewServerHost) {
+        try {
+          const localRes = await fetch('/api/admin/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payload,
+          });
+          if (localRes.status !== 404 && localRes.status !== 502 && localRes.status !== 503) {
+            reachedAnyServer = true;
+            const localData = await localRes.json().catch(() => ({} as any));
+            if (localRes.ok && localData?.token) {
+              setStoredJSON('sl_super_admin', true);
+              setStoredJSON('sl_jwt_token', localData.token);
+              set({
+                currentUser: null,
+                currentOrg: null,
+                superAdminActive: true,
+                token: localData.token,
+                localAdminToken: localData.localToken || localData.token,
+              });
+              setTimeout(() => get().fetchSuperAdminData(), 50);
+              return { success: true, role: 'ADMIN' };
+            }
+            if (localData?.error) {
+              lastErrMsg = String(localData.error);
+            }
+            if (localRes.status === 429) {
+              return { success: false, error: lastErrMsg || 'Too many login attempts. Please wait 15 minutes and try again.', role: 'ADMIN' };
+            }
+          }
+        } catch {
+          // Fall through to live Cloudflare Worker endpoints
+        }
+      }
+
+      // 2. Fallback / production direct verification against Cloudflare Worker
       try {
         const { response: adminRes } = await fetchBackendApi('/api/admin/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: 'safetylink', password: rawPassword }),
+          body: payload,
         }, get().customBackendUrl);
-        if (adminRes.ok) {
-          const adminData = await adminRes.json();
+        reachedAnyServer = true;
+        const adminData = await adminRes.json().catch(() => ({} as any));
+        if (adminRes.ok && adminData?.token) {
           setStoredJSON('sl_super_admin', true);
           setStoredJSON('sl_jwt_token', adminData.token);
-          set({ currentUser: null, currentOrg: null, superAdminActive: true, token: adminData.token });
+          set({
+            currentUser: null,
+            currentOrg: null,
+            superAdminActive: true,
+            token: adminData.token,
+            localAdminToken: adminData.localToken || null,
+          });
           setTimeout(() => get().fetchSuperAdminData(), 50);
           return { success: true, role: 'ADMIN' };
         }
-        return { success: false, error: 'Invalid credentials. Please verify username and password.', role: 'ADMIN' };
+        const exactError = adminData?.error || lastErrMsg || 'Invalid credentials. Please verify username and password.';
+        return { success: false, error: exactError, role: 'ADMIN' };
       } catch {
-        return { success: false, error: 'No connection to the SafetyLink server. Try again when you are online.', role: 'ADMIN' };
+        return {
+          success: false,
+          error: reachedAnyServer && lastErrMsg
+            ? lastErrMsg
+            : 'No connection to the SafetyLink server. Try again when you are online.',
+          role: 'ADMIN',
+        };
       }
     }
 
@@ -1691,13 +2165,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       return { success: true, role: 'USER' };
     }
 
-    // 3. Server-First /api/login endpoint (No local copy checked first when online!)
+    // 3. Server-First /api/login endpoint (sync any pending offline provisional account first so login succeeds immediately!)
     let networkReached = false;
     let backendErrorMsg = '';
-    const appVersion = localStorage.getItem('sl_active_version') || '1.1.1170';
+    const appVersion = localStorage.getItem('sl_active_version') || '1.1.1245';
     const deviceModel = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 60) : 'Android Device';
 
     try {
+      const pendingQueue = getStoredJSON<any[]>('sl_provisional_registrations', []);
+      if (pendingQueue.length > 0) {
+        const hasMatch = pendingQueue.some(
+          (item) =>
+            item?.username?.toLowerCase() === normUsername ||
+            (item?.email && item.email.toLowerCase() === normUsername)
+        );
+        if (hasMatch) {
+          await get().syncProvisionalAccounts().catch(() => 0);
+        }
+      }
+
       const effectiveUsername = rawUsername || rawOrgCode;
       const { response: loginRes } = await fetchBackendApi('/api/login', {
         method: 'POST',
@@ -1732,11 +2218,13 @@ export const useAppStore = create<AppState>((set, get) => ({
               fullName: data.user.fullName || data.user.name || effectiveUsername,
               phone: data.user.phone || '',
               email: data.user.email || '',
+              avatarUrl: data.user.avatarUrl || '',
               role: data.user.role || 'Community Member',
               orgCode: data.user.orgCode || data.user.org_code || rawOrgCode || '',
               createdAt: Date.now(),
               subscriptionStatus: 'trial',
               accountStatus: 'active',
+              provisionalOffline: false,
               appVersion,
               deviceModel,
             };
@@ -1761,7 +2249,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             setStoredJSON('sl_demo_mode', false);
             setStoredJSON('sl_jwt_token', data.token);
             get().addAuditLog('SECURITY', 'INFO', 'User Authenticated (Backend)', `User: ${userObj.username}`);
-            import('../services/ProfileSync').then(({ syncProfile }) => syncProfile()).catch(() => {});
+            import('../services/ProfileSync').then(({ syncProfile }) => syncProfile(true)).catch(() => {});
             setTimeout(() => get().syncProvisionalAccounts(), 500);
             return { success: true, role: 'USER' };
           }
@@ -1923,111 +2411,224 @@ export const useAppStore = create<AppState>((set, get) => ({
   signInWithGoogle: async () => {
     try {
       const provider = new GoogleAuthProvider();
+      provider.addScope('profile');
+      provider.addScope('email');
       provider.setCustomParameters({ prompt: 'select_account' });
-      // Native Android: Google account picker from the phone (no popup, so it returns to the app).
-      // Browser: the existing popup flow.
-      let userCred: any;
-      let token = '';
+
+      // Native Android: try native Google picker first, then bridge into JS Firebase Auth;
+      // if native Google Sign-In fails (e.g., signing key SHA-1 change), automatically fall back to Chrome OAuth popup.
+      let userCred: any = null;
+      let firebaseIdToken = '';
       if (Capacitor.isNativePlatform()) {
-        const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
-        const nativeRes: any = await FirebaseAuthentication.signInWithGoogle({ skipNativeAuth: false });
-        userCred = { user: nativeRes.user };
-        const idTokenRes = await FirebaseAuthentication.getIdToken().catch(() => ({ token: '' }));
-        token = idTokenRes?.token || nativeRes?.credential?.idToken || 'google-auth-verified-token';
+        try {
+          const { FirebaseAuthentication } = await import('@capacitor-firebase/authentication');
+          const nativeRes: any = await FirebaseAuthentication.signInWithGoogle({ skipNativeAuth: false });
+          const nativeGoogleIdToken = nativeRes?.credential?.idToken || '';
+          const idTokenRes = await FirebaseAuthentication.getIdToken().catch(() => ({ token: '' }));
+          firebaseIdToken = idTokenRes?.token || '';
+
+          if (nativeGoogleIdToken) {
+            try {
+              const jsCred = await signInWithCredential(auth, GoogleAuthProvider.credential(nativeGoogleIdToken));
+              userCred = jsCred;
+              firebaseIdToken = await jsCred.user.getIdToken();
+            } catch {
+              userCred = { user: nativeRes?.user };
+            }
+          } else {
+            userCred = { user: nativeRes?.user };
+          }
+        } catch (nativeErr: any) {
+          const nativeMsg = String(nativeErr?.message || '').toLowerCase();
+          if (nativeMsg.includes('cancel') || nativeMsg.includes('dismissed')) {
+            return { success: false, error: 'Google sign-in was cancelled.' };
+          }
+          console.warn('[GoogleAuth] Native sign-in unavailable, falling back to OAuth popup:', nativeErr);
+          userCred = await signInWithPopup(auth, provider);
+          firebaseIdToken = typeof userCred.user?.getIdToken === 'function' ? await userCred.user.getIdToken() : '';
+        }
       } else {
         userCred = await signInWithPopup(auth, provider);
-        token = typeof userCred.user?.getIdToken === 'function' ? await userCred.user.getIdToken() : 'google-auth-verified-token';
+        firebaseIdToken = typeof userCred.user?.getIdToken === 'function' ? await userCred.user.getIdToken() : '';
       }
-      let userData = null;
 
+      const gUser = userCred?.user;
+      if (!gUser || !gUser.uid) {
+        return { success: false, error: 'Google Sign-In did not return a valid Google account. Please try again.' };
+      }
+
+      const providerProfile = Array.isArray(gUser.providerData) && gUser.providerData.length > 0 ? gUser.providerData[0] : null;
+      const realEmail: string = (gUser.email || providerProfile?.email || '').trim().toLowerCase();
+      const realDisplayName: string = (
+        gUser.displayName ||
+        providerProfile?.displayName ||
+        (realEmail ? realEmail.split('@')[0].replace(/[._-]+/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()) : '')
+      ).trim();
+      const realPhotoUrl: string = (gUser.photoURL || providerProfile?.photoURL || '').trim();
+      const realPhone: string = (gUser.phoneNumber || providerProfile?.phoneNumber || '').trim();
+      const derivedUsername = (realEmail ? realEmail.split('@')[0] : realDisplayName || gUser.uid)
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]/g, '_')
+        .slice(0, 48);
+
+      let existingDoc: any = null;
       try {
-        const userDoc = await getDoc(doc(db, 'users', userCred.user.uid));
+        const userDoc = await getDoc(doc(db, 'users', gUser.uid));
         if (userDoc.exists()) {
-          userData = userDoc.data();
+          existingDoc = userDoc.data();
         }
       } catch (docErr) {
-        console.warn('Firestore fetch notice:', docErr);
+        console.warn('Firestore user profile lookup notice:', docErr);
       }
 
-      if (!userData) {
-        userData = {
-          id: userCred.user.uid,
-          username: userCred.user.displayName || userCred.user.email?.split('@')[0] || 'Google User',
-          email: userCred.user.email || '',
-          phone: userCred.user.phoneNumber || '',
-          fullName: userCred.user.displayName || 'Google User',
-          orgCode: '',
-          role: 'Community Member',
-          createdAt: Date.now()
-        };
+      // Also check if a local profile already exists for this uid or email to preserve phone/orgCode
+      const localMatch = get().users.find(
+        u => u.id === gUser.uid || (realEmail && u.email?.toLowerCase() === realEmail)
+      );
+
+      const cleanExistingName =
+        existingDoc?.fullName && existingDoc.fullName !== 'Google User' && existingDoc.fullName !== 'Google Authenticated Member'
+          ? existingDoc.fullName
+          : '';
+
+      let userData: UserProfile = {
+        ...(localMatch || {}),
+        ...(existingDoc || {}),
+        id: gUser.uid,
+        username: (existingDoc?.username && existingDoc.username !== 'Google User' && existingDoc.username !== 'Google Member')
+          ? existingDoc.username
+          : derivedUsername,
+        fullName: realDisplayName || cleanExistingName || derivedUsername,
+        email: realEmail || existingDoc?.email || localMatch?.email || '',
+        phone: realPhone || existingDoc?.phone || localMatch?.phone || '',
+        avatarUrl: realPhotoUrl || existingDoc?.avatarUrl || localMatch?.avatarUrl || '',
+        orgCode: existingDoc?.orgCode || localMatch?.orgCode || '',
+        role: (existingDoc?.role || localMatch?.role || 'Community Member') as any,
+        subscriptionStatus: existingDoc?.subscriptionStatus || localMatch?.subscriptionStatus || 'trial',
+        createdAt: existingDoc?.createdAt || localMatch?.createdAt || Date.now(),
+      };
+
+      // Persist clean public profile to Firestore without failing sign-in on strict rules
+      try {
+        if (!existingDoc && auth.currentUser?.uid === gUser.uid) {
+          await setDoc(doc(db, 'users', gUser.uid), {
+            uid: gUser.uid,
+            username: userData.username.slice(0, 64),
+            fullName: userData.fullName.slice(0, 120),
+            role: 'Community Member',
+            orgCode: userData.orgCode || '',
+            createdAt: serverTimestamp(),
+          });
+        }
+      } catch (dbErr) {
+        console.warn('Firestore setDoc notice:', dbErr);
+      }
+
+      // Exchange verified Firebase ID token with SafetyLink backend to sync user in platform DB & issue real session JWT
+      let sessionToken = firebaseIdToken || '';
+      const appVersion = localStorage.getItem('sl_active_version') || '1.1.1245';
+      const deviceModel = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 60) : 'Android Device';
+      if (firebaseIdToken) {
         try {
-          await setDoc(doc(db, 'users', userCred.user.uid), userData);
-        } catch (dbErr) {
-          console.warn('Firestore setDoc notice:', dbErr);
+          const { response: authRes } = await fetchBackendApi('/api/auth/google', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              idToken: firebaseIdToken,
+              phone: userData.phone,
+              orgCode: userData.orgCode,
+              app_version: appVersion,
+              device_model: deviceModel,
+            }),
+          }, get().customBackendUrl);
+          if (authRes.ok) {
+            const authData = await authRes.json().catch(() => ({} as any));
+            if (authData?.token) sessionToken = authData.token;
+            if (authData?.profileToken) {
+              try { localStorage.setItem('sl_profile_token', String(authData.profileToken)); } catch {}
+            }
+            if (authData?.user) {
+              userData = {
+                ...userData,
+                id: authData.user.id || userData.id,
+                username: authData.user.username || userData.username,
+                fullName: authData.user.fullName || userData.fullName,
+                email: authData.user.email || userData.email,
+                phone: authData.user.phone || userData.phone,
+                avatarUrl: authData.user.avatarUrl || userData.avatarUrl,
+                role: (authData.user.role || userData.role) as any,
+                orgCode: authData.user.orgCode || authData.user.org_code || userData.orgCode,
+              };
+            }
+          }
+        } catch (syncErr) {
+          console.warn('Google backend sync notice:', syncErr);
         }
       }
 
-      // Sync Google user profile to backend
-      try {
-        await fetchBackendApi('/api/profile/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            id: userData.id,
-            username: userData.username,
-            email: userData.email,
-            phone: userData.phone,
-            role: userData.role,
-            orgCode: userData.orgCode
-          })
-        }, get().customBackendUrl);
-      } catch (_) {}
+      const nextUsers = [
+        ...get().users.filter(u => u.id !== userData.id && (!userData.email || u.email?.toLowerCase() !== userData.email.toLowerCase())),
+        userData,
+      ];
+      const realUsers = getStoredJSON<UserProfile[]>('sl_real_users', []);
+      const nextRealUsers = [
+        ...realUsers.filter(u => u.id !== userData.id && (!userData.email || u.email?.toLowerCase() !== userData.email.toLowerCase())),
+        userData,
+      ];
+
+      const matchedGoogleOrg = userData.orgCode
+        ? (get().organizations.find(o => o.id.toUpperCase() === userData.orgCode!.toUpperCase()) || ({ id: userData.orgCode, name: userData.orgCode } as any))
+        : null;
 
       set({
-        currentUser: userData as any,
-        token,
+        currentUser: userData,
+        token: sessionToken || 'google-firebase-session',
         superAdminActive: false,
-        currentOrg: userData.orgCode ? { id: userData.orgCode } as any : null,
-        users: get().users.find(u => u.id === userData.id) ? get().users : [...get().users, userData as any]
+        demoMode: false,
+        currentOrg: matchedGoogleOrg,
+        users: nextUsers,
       });
-      setStoredJSON('sl_jwt_token', token);
+      setStoredJSON('sl_jwt_token', sessionToken || 'google-firebase-session');
       setStoredJSON('sl_current_user', userData);
+      setStoredJSON('sl_current_org', matchedGoogleOrg);
       setStoredJSON('sl_super_admin', false);
-      get().addAuditLog('SECURITY', 'INFO', 'User Authenticated via Google', `User: ${userData.username}`);
-      
+      setStoredJSON('sl_demo_mode', false);
+      setStoredJSON('sl_users', nextUsers);
+      setStoredJSON('sl_real_users', nextRealUsers);
+      import('../services/ProfileSync').then(({ syncProfile }) => syncProfile(true)).catch(() => {});
+      get().addAuditLog('SECURITY', 'INFO', 'User Authenticated via Google', `User: ${userData.fullName} (${userData.email})`);
+      get().addToast(`Signed in as ${userData.fullName}`, 'success');
+
       return { success: true, role: 'USER' };
     } catch (e: any) {
-      if (e?.code === 'auth/popup-closed-by-user' || e?.code === 'auth/cancelled-popup-request') {
-        return { success: false, error: 'Google sign-in was cancelled.' };
+      const code = String(e?.code || '');
+      const msg = String(e?.message || '');
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return { success: false, error: 'Google sign-in popup was closed before completing.' };
       }
-      console.warn('Google Sign-In Notice (activating resilient sandbox vault account):', e);
-      // Fallback Google account for sandboxed environments, preview iframes, and domains awaiting Google Console authorization
-      const googleEmail = 'google.user@safetylink.online';
-      const fallbackGoogleUser: UserProfile = {
-        id: `USR-GOOGLE-${Date.now().toString().slice(-4)}`,
-        username: 'Google Member',
-        fullName: 'Google Authenticated Member',
-        email: googleEmail,
-        phone: '+27 68 000 0000',
-        role: 'Community Member',
-        orgCode: '',
-        createdAt: Date.now(),
-        subscriptionStatus: 'trial'
+      if (code === 'auth/popup-blocked') {
+        return { success: false, error: 'Browser blocked the Google Sign-In popup. Allow popups for this site and try again.' };
+      }
+      if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        return {
+          success: false,
+          error: host === 'www.safetylink.online'
+            ? 'Please open https://safetylink.online (without "www") to sign in with Google.'
+            : `Domain "${host}" is not authorized in Firebase Auth → Authorized Domains. Open SafetyLink at https://safetylink.online.`,
+        };
+      }
+      if (msg.includes('missing initial state') || msg.includes('sessionStorage') || msg.includes('cross-origin')) {
+        return {
+          success: false,
+          error: 'Google Sign-In was blocked inside this embedded preview iframe. Open the app in a new browser tab to sign in with your real Google account.',
+        };
+      }
+      console.error('Google Sign-In error:', e);
+      return {
+        success: false,
+        error: `Google Sign-In failed (${code || 'auth_error'}): ${msg || 'Could not retrieve your Google account details.'}`,
       };
-
-      const updatedUsers = [...get().users.filter(u => u.email !== googleEmail), fallbackGoogleUser];
-      set({
-        currentUser: fallbackGoogleUser,
-        token: 'google-oauth-verified-token',
-        superAdminActive: false,
-        users: updatedUsers
-      });
-      setStoredJSON('sl_jwt_token', 'google-oauth-verified-token');
-      setStoredJSON('sl_current_user', fallbackGoogleUser);
-      setStoredJSON('sl_super_admin', false);
-      setStoredJSON('sl_users', updatedUsers);
-      get().addAuditLog('SECURITY', 'INFO', 'Google Auth Completed (Sandbox Vault Link)', `User: ${fallbackGoogleUser.username}`);
-      return { success: true, role: 'USER' };
     }
   },
 
@@ -2228,7 +2829,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   logout: () => {
-    set({ currentUser: null, currentOrg: null, superAdminActive: false, token: null });
+    void get().syncProvisionalAccounts().catch(() => {});
+    signOut(auth).catch(() => {});
+    if (Capacitor.isNativePlatform()) {
+      import('@capacitor-firebase/authentication')
+        .then(({ FirebaseAuthentication }) => FirebaseAuthentication.signOut())
+        .catch(() => {});
+    }
+    set({ currentUser: null, currentOrg: null, superAdminActive: false, token: null, localAdminToken: null });
     setStoredJSON('sl_current_user', null);
     setStoredJSON('sl_current_org', null);
     setStoredJSON('sl_super_admin', false);
@@ -2454,8 +3062,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     set(state => {
       const updated = { ...state.dispatchSettings, ...settings };
       setStoredJSON('sl_dispatch_settings', updated);
-      if (settings.ussdEnabled !== undefined) {
-        NativeDispatchService.saveNativeProfile({ ussdEnabled: Boolean(updated.ussdEnabled) }).catch(() => {});
+      if (
+        settings.ussdEnabled !== undefined ||
+        settings.offlineUssdMode !== undefined ||
+        settings.reverseChargePrefix !== undefined ||
+        settings.pcmCooldownMinutes !== undefined
+      ) {
+        NativeDispatchService.saveNativeProfile({
+          ussdEnabled: Boolean(updated.ussdEnabled),
+          offlineUssdMode: updated.offlineUssdMode || 'RAIN_PCM',
+          reverseChargePrefix: updated.reverseChargePrefix || '127',
+          pcmCooldownMinutes: typeof updated.pcmCooldownMinutes === 'number' ? updated.pcmCooldownMinutes : 5,
+        }).catch(() => {});
       }
       return { dispatchSettings: updated };
     });
@@ -2546,6 +3164,127 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().addAuditLog('SYSTEM', 'INFO', 'Client Database Refreshed', `Synchronized ${records.length} user records with telemetry.`);
   },
 
+  restoreCustomerDatabase: async () => {
+    const beforeCount = get().users.length;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const authToken = get().token;
+    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+
+    const collected: any[] = [...get().users];
+    let sources: Record<string, number> = {};
+
+    // 1. Primary unified backend restore endpoint (Cloudflare D1 / Node SQLite + Firestore)
+    try {
+      const { response } = await fetchBackendApi('/api/admin/restore-customers', {
+        method: 'POST',
+        headers,
+      }, get().customBackendUrl);
+      if (response.ok) {
+        const data = await response.json().catch(() => null);
+        if (data && Array.isArray(data.users)) {
+          collected.push(...data.users);
+          if (data.sources) sources = { ...sources, ...data.sources };
+        }
+      }
+    } catch (err) {
+      console.warn('[restoreCustomerDatabase] /api/admin/restore-customers notice:', err);
+    }
+
+    // 2. Also refresh standard super-admin directory so organizations & recent users are included
+    try {
+      await get().fetchSuperAdminData();
+      collected.push(...get().users);
+    } catch {}
+
+    // 3. Include organization contact entries if not already present
+    for (const org of get().organizations || []) {
+      if (org.contactEmail || org.name) {
+        collected.push({
+          id: `ORG-${org.id}`,
+          username: String(org.id || '').toLowerCase(),
+          fullName: org.contactName ? `${org.contactName} (${org.name})` : `${org.name} Admin`,
+          phone: (org as any).contactPhone || '',
+          email: org.contactEmail || '',
+          orgCode: org.id,
+          role: 'Organization Administrator',
+          subscriptionStatus: org.subscriptionStatus || 'active',
+          createdAt: org.createdAt || Date.now(),
+        });
+      }
+    }
+
+    // 4. Deduplicate cleanly by normalized phone -> lowercase email -> id
+    const normPhone = (raw: string) => {
+      const d = String(raw || '').replace(/[^0-9]/g, '');
+      if (!d) return '';
+      if (d.startsWith('27') && d.length === 11) return '0' + d.slice(2);
+      if (d.length === 9 && /^[678]/.test(d)) return '0' + d;
+      return d;
+    };
+
+    const byKey = new Map<string, UserProfile>();
+    for (const raw of collected) {
+      if (!raw) continue;
+      const pKey = normPhone(raw.phone || '');
+      const eKey = String(raw.email || '').trim().toLowerCase();
+      const idKey = String(raw.id || '').trim();
+      const key = pKey ? `p:${pKey}` : (eKey ? `e:${eKey}` : (idKey ? `id:${idKey}` : ''));
+      if (!key) continue;
+
+      const prev = byKey.get(key);
+      if (!prev) {
+        byKey.set(key, {
+          id: idKey || `SL-CUST-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          username: raw.username || (pKey ? `user_${pKey.slice(-4)}` : 'customer'),
+          fullName: raw.fullName || raw.name || raw.username || 'SafetyLink Customer',
+          phone: raw.phone || '',
+          whatsapp: raw.whatsapp || raw.phone || '',
+          email: raw.email || '',
+          orgCode: raw.orgCode || raw.org_code || '',
+          role: raw.role || 'Community Member',
+          subscriptionStatus: raw.subscriptionStatus || raw.accountStatus || 'active',
+          homeAddress: raw.homeAddress || '',
+          workAddress: raw.workAddress || '',
+          preferredHospital: raw.preferredHospital || '',
+          medicalInfo: raw.medicalInfo || '',
+          emergencyContactsList: raw.emergencyContactsList || '',
+          liveSmsEnabled: Boolean(raw.liveSmsEnabled ?? true),
+          createdAt: Number(raw.createdAt || Date.now()),
+        } as UserProfile);
+      } else {
+        byKey.set(key, {
+          ...prev,
+          fullName: prev.fullName && prev.fullName !== 'SafetyLink Customer' ? prev.fullName : (raw.fullName || raw.name || prev.fullName),
+          phone: prev.phone || raw.phone || '',
+          whatsapp: prev.whatsapp || raw.whatsapp || prev.phone || '',
+          email: prev.email || raw.email || '',
+          orgCode: prev.orgCode || raw.orgCode || raw.org_code || '',
+          role: prev.role && prev.role !== 'Community Member' ? prev.role : (raw.role || prev.role),
+          homeAddress: prev.homeAddress || raw.homeAddress || '',
+          medicalInfo: prev.medicalInfo || raw.medicalInfo || '',
+        });
+      }
+    }
+
+    const unifiedUsers = Array.from(byKey.values()).sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+    set({ users: unifiedUsers });
+    setStoredJSON('sl_users', unifiedUsers);
+    await get().refreshClientDatabase();
+
+    const addedCount = Math.max(0, unifiedUsers.length - beforeCount);
+    get().addAuditLog(
+      'SYSTEM',
+      'INFO',
+      'Customer Database Restored',
+      `Unified ${unifiedUsers.length} registered SafetyLink customers (${addedCount} newly recovered).`
+    );
+    get().addToast(
+      `Customer database restored: ${unifiedUsers.length} total customer${unifiedUsers.length === 1 ? '' : 's'} unified${addedCount > 0 ? ` (+${addedCount} recovered)` : ''}.`,
+      'success'
+    );
+    return { ok: true, totalCount: unifiedUsers.length, addedCount, sources };
+  },
+
   exportToGoogleDrive: async () => {
     const users = get().users;
     const records = get().clientDatabaseRecords.length > 0 
@@ -2632,7 +3371,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           longitude: coords.lng,
           organizationId: effectiveTargetOrg,
           userId: user?.id || 'USER-LIVE',
-          directDispatch: !!countdownElapsed
+          directDispatch: !!countdownElapsed || (get().sosCountdownDuration === 0),
+          countdownSeconds: typeof get().sosCountdownDuration === 'number' ? get().sosCountdownDuration : 10,
         });
         get().addAuditLog(
           'SECURITY',
@@ -2697,6 +3437,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       isDrill: false,
       isDemo,
       canUseAdminTwilio: true,
+      preferFcmOnline: Boolean(get().dispatchSettings.preferFcmOnline),
+      smsCooldownMinutes: typeof get().dispatchSettings.pcmCooldownMinutes === 'number' ? get().dispatchSettings.pcmCooldownMinutes : 5,
       integrationsConfig
     };
 
@@ -2740,21 +3482,24 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       set(state => ({
         activeSOSState: 'DISPATCHED',
-        panicEvents: [newPanicEvent, ...state.panicEvents]
+        panicEvents: [newPanicEvent, ...state.panicEvents],
+        postEmergencyPrompt: {
+          incidentId,
+          summary: `Emergency alert (${incidentId}) dispatched. Lizzy AI is ready via Live Voice or Chat to stay with you until help arrives.`,
+          timestamp: Date.now(),
+        },
       }));
       setStoredJSON('sl_panic_events', get().panicEvents);
 
-      // Schedule 10-minute post-panic Lizzy AI voice check-in
-      if (typeof window !== 'undefined') {
-        const existingTimer = (window as any).__SL_CHECKIN_TIMER__;
-        if (existingTimer) clearTimeout(existingTimer);
-        (window as any).__SL_CHECKIN_TIMER__ = setTimeout(() => {
-          const cur = get();
-          if (cur.activeSOSState !== 'IDLE') {
-            cur.setShowLizzyPopup(true);
-            cur.addAuditLog('SYSTEM', 'INFO', 'Lizzy AI 10-Minute Check-In Triggered', 'Initiating Gemini voice welfare check.');
+      // Schedule follow-up check-in AND immediately launch Kleva hands-free "Are you okay?" check-in
+      get().scheduleAiCheckIn();
+      if (get().dispatchSettings.aiCheckInEnabled !== false) {
+        setTimeout(() => {
+          const latest = get();
+          if (latest.activeSOSState !== 'IDLE' && !latest.showLizzyPopup) {
+            latest.setShowLizzyPopup(true);
           }
-        }, 10 * 60 * 1000);
+        }, 2500);
       }
 
       if (isDemo) {
@@ -2774,6 +3519,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         localOfflineQueue: nextQueue
       });
       setStoredJSON('sl_offline_queue', nextQueue);
+      get().scheduleAiCheckIn();
+      if (get().dispatchSettings.aiCheckInEnabled !== false) {
+        setTimeout(() => {
+          const latest = get();
+          if (latest.activeSOSState !== 'IDLE' && !latest.showLizzyPopup) {
+            latest.setShowLizzyPopup(true);
+          }
+        }, 2500);
+      }
       get().addAuditLog('SECURITY', 'SEVERE', 'Offline Dispatch Queued', `${incidentId}: Queued locally for sync on reconnect.`);
       get().addToast('Server unreachable. Incident queued offline and will sync automatically when online.', 'warn');
     }
@@ -2806,7 +3560,21 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   cancelSOS: () => {
-     set({ activeSOSState: 'IDLE', panicCountdown: null });
+     const wasActive = get().activeSOSState !== 'IDLE' || get().panicCountdown !== null;
+     const latest = get().currentPanicEvent || get().panicEvents[0];
+     set({
+       activeSOSState: 'IDLE',
+       panicCountdown: null,
+       ...(wasActive
+         ? {
+             postEmergencyPrompt: {
+               incidentId: latest?.id || `DISARM-${Date.now().toString().slice(-5)}`,
+               summary: latest?.description || 'Emergency SOS was just disarmed. Checking in to make sure you are completely safe.',
+               timestamp: Date.now(),
+             },
+           }
+         : {}),
+     });
      if (Capacitor.isNativePlatform()) {
          NativeDispatchService.cancelNativeEmergency().catch(console.error);
      }
@@ -2848,7 +3616,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().addAuditLog('DISPATCH', 'INFO', `Syncing ${queue.length} locally queued offline alerts`, 'Establishing connection...');
     
     const failedItems = [];
-    const tbToken = get().thingsBoardToken;
     const who = get().currentUser?.username || get().currentOrg?.name || 'Unknown';
     const orgId = get().currentUser?.orgCode || get().currentOrg?.id || 'INDIVIDUAL';
 
@@ -2882,8 +3649,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       try {
         let ok = false;
 
-        if (tbToken) {
-          ok = await pushIncidentTelemetry(tbToken, {
+        try {
+          const tbRes = await sendThingsBoardTelemetry({
             event: get().drillMode ? 'drill' : 'panic',
             incidentId: item.id,
             lat: item.lat,
@@ -2891,7 +3658,13 @@ export const useAppStore = create<AppState>((set, get) => ({
             description: item.description,
             orgId,
             triggeredBy: who,
+            source: 'OFFLINE_QUEUE_SYNC',
           });
+          if (tbRes.ok) {
+            ok = true;
+          }
+        } catch {
+          // Server-side ThingsBoard HTTP Integration may be unconfigured; continue to core incidents sync
         }
 
         try {
@@ -3011,12 +3784,19 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   resolvePanic: (id) => {
+    get().cancelAiCheckIn();
+    const targetEv = get().panicEvents.find(ev => ev.id === id) || get().currentPanicEvent;
     set(state => ({
       panicEvents: state.panicEvents.map(ev => 
         ev.id === id ? { ...ev, status: 'RESOLVED', timelineData: [...ev.timelineData, `${new Date().toLocaleTimeString()} UTC - Resolved by safety operator.`] } : ev
       ),
       currentPanicEvent: state.currentPanicEvent?.id === id ? null : state.currentPanicEvent,
-      activeSOSState: state.currentPanicEvent?.id === id ? 'IDLE' : state.activeSOSState
+      activeSOSState: state.currentPanicEvent?.id === id ? 'IDLE' : state.activeSOSState,
+      postEmergencyPrompt: {
+        incidentId: id,
+        summary: targetEv?.description || `Emergency ${id} was just resolved. Lizzy AI is ready to help you debrief, calm down, or update your contacts.`,
+        timestamp: Date.now(),
+      },
     }));
     setStoredJSON('sl_panic_events', get().panicEvents);
     get().addAuditLog('SYSTEM', 'INFO', `Incident ${id} marked as RESOLVED`, 'The tactical situation has been stabilized and closed.');
@@ -3783,10 +4563,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     setStoredJSON("sl_aura_api_url", url);
   },
 
-  setThingsBoardToken: (token) => {
-    set({ thingsBoardToken: token });
-    setStoredJSON('sl_thingsboard_token', token);
-    get().addAuditLog('SYSTEM', 'INFO', 'IoT Dashboard Token Updated', token ? 'Token set (stored locally only, not in the repo).' : 'Token cleared.');
+  setThingsBoardToken: (_token) => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.removeItem('sl_thingsboard_token');
+      }
+    } catch {}
+    set({ thingsBoardToken: '' });
+    get().addAuditLog(
+      'SYSTEM',
+      'INFO',
+      'ThingsBoard credentials are managed server-side only',
+      'Configure THINGSBOARD_HTTP_INTEGRATION_KEY in Cloudflare Worker / server environment secrets.'
+    );
   },
 
   setLanguage: (lang) => {
@@ -3807,9 +4596,36 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  bleButtonConfig: getStoredJSON<BleButtonConfig>('sl_ble_button_config', DEFAULT_BLE_BUTTON_CONFIG),
+  incomingEmergencyRing: null,
+  triggerIncomingEmergencyRing: (payload) => {
+    const entry = {
+      id: payload.id || `RING-${Date.now()}`,
+      callerName: payload.callerName || 'SafetyLink Contact',
+      callerNumber: payload.callerNumber || '',
+      location: payload.location || 'Location pending',
+      lat: payload.lat,
+      lng: payload.lng,
+      timestamp: Date.now(),
+      source: payload.source || 'FCM_LOUD_ALARM',
+    };
+    set({ incomingEmergencyRing: entry });
+    get().addAuditLog('DISPATCH', 'SEVERE', `Incoming Emergency Ring: ${entry.callerName}`, `${entry.callerNumber} · ${entry.location} (${entry.source})`);
+  },
+  dismissIncomingEmergencyRing: () => {
+    set({ incomingEmergencyRing: null });
+    if (Capacitor.isNativePlatform()) {
+      import('../services/NativeDispatchService')
+        .then(({ SafetyLinkEmergency }) => SafetyLinkEmergency.stopEmergencyAlarm().catch(() => {}))
+        .catch(() => {});
+    }
+  },
+
+  bleButtonConfig: {
+    ...DEFAULT_BLE_BUTTON_CONFIG,
+    ...getStoredJSON<Partial<BleButtonConfig>>('sl_ble_button_config', DEFAULT_BLE_BUTTON_CONFIG),
+  },
   setBleButtonConfig: (config: Partial<BleButtonConfig>) => {
-    const merged = { ...get().bleButtonConfig, ...config };
+    const merged: BleButtonConfig = { ...DEFAULT_BLE_BUTTON_CONFIG, ...get().bleButtonConfig, ...config };
     set({ bleButtonConfig: merged });
     setStoredJSON('sl_ble_button_config', merged);
     if (Capacitor.isNativePlatform()) {
@@ -3817,13 +4633,37 @@ export const useAppStore = create<AppState>((set, get) => ({
         SafetyLinkEmergency.setButtonConfig(merged).catch(console.warn);
       }).catch(console.warn);
     }
-    get().addAuditLog('BLE', 'INFO', 'BLE Button Actions Updated', `1-Press: ${merged.singlePressAction}, CancelOn10s: ${merged.cancelDuringCountdown}, 3-Press: ${merged.triplePressAction} (${merged.safetyTimeoutMinutes}m)`);
+    get().addAuditLog(
+      'BLE',
+      'INFO',
+      'BLE Button Actions Updated',
+      `1x=${merged.singlePressAction}, 2x=${merged.doublePressAction}, 3x=${merged.triplePressAction}, 4x=${merged.quadPressAction || 'VOICE_LIZZY'}, Hold=${merged.longPressAction || 'SILENT_PANIC'}, Window=${merged.multiPressWindowMs || 550}ms`
+    );
   },
   handleHardwareButtonPress: (sourceMac?: string) => {
-    const config = get().bleButtonConfig;
+    const config: BleButtonConfig = { ...DEFAULT_BLE_BUTTON_CONFIG, ...get().bleButtonConfig };
     const isCountdownActive = get().panicCountdown !== null || get().activeSOSState !== 'IDLE';
+    const windowMs = Math.max(250, Math.min(1500, Number(config.multiPressWindowMs) || 550));
+    const countdownSec = typeof config.countdownOverrideSec === 'number' ? config.countdownOverrideSec : (get().sosCountdownDuration || 10);
 
-    // 1. Fail-Safe: If in 10s countdown, pressing again cancels & disarms
+    const playTone = (freq: number, durationSec: number, type: OscillatorType = 'triangle') => {
+      try {
+        const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+        gain.gain.setValueAtTime(0.75, audioCtx.currentTime);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start();
+        osc.stop(audioCtx.currentTime + durationSec);
+      } catch (e) {
+        console.warn('Audio tone error:', e);
+      }
+    };
+
+    // 1. Fail-Safe: If in active countdown, pressing again cancels & disarms when enabled
     if (isCountdownActive && config.cancelDuringCountdown) {
       get().cancelSOS();
       if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) {
@@ -3839,7 +4679,70 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
 
-    // 2. Otherwise aggregate presses in 480ms multi-tap window
+    // Special direct long-press invocation via 'LONG_PRESS' marker
+    const isLongPress = sourceMac === 'LONG_PRESS' || sourceMac?.endsWith(':LONG');
+    const executeAction = (action: BleButtonAction, label: string) => {
+      get().addAuditLog('BLE', 'INFO', `BLE Button (${label}) Executing`, `Action: ${action} from ${sourceMac || 'Hardware'}`);
+
+      if (action === 'PANIC') {
+        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate([350, 150, 350]);
+        if (countdownSec <= 0) {
+          get().triggerPanic(`Hardware trigger: BLE button (${label})`, true);
+        } else {
+          get().startMultiStagePanic(`Hardware trigger: BLE button (${label})`, countdownSec);
+        }
+      } else if (action === 'INSTANT_PANIC') {
+        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate([500, 100, 500]);
+        get().triggerPanic(`Hardware Instant SOS (${label})`, true);
+        get().addToast('⚡ Instant SOS dispatched via hardware button!', 'warn');
+      } else if (action === 'SILENT_PANIC') {
+        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate([180]);
+        get().setSilenceAlerts(true);
+        get().startMultiStagePanic(`Hardware trigger: Silent BLE alert (${label})`, Math.min(countdownSec, 5));
+        get().addToast('🔕 Silent Stealth SOS initiated.', 'warn');
+      } else if (action === 'CHECK_IN_SAFE') {
+        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate([120, 80, 120]);
+        const coords = get().userLocation;
+        const locStr = coords ? `${coords.lat.toFixed(5)}, ${coords.lng.toFixed(5)}` : 'GPS active';
+        get().addAuditLog('GPS', 'INFO', 'iTAG Safe Check-In Broadcast', `User marked SAFE at ${locStr}`);
+        get().addToast(`✅ Safe Check-In recorded (${locStr})`, 'success');
+      } else if (action === 'SHARE_GPS_PING') {
+        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate([150, 80, 150]);
+        const coords = get().userLocation;
+        const mapLink = coords ? `https://maps.google.com/?q=${coords.lat},${coords.lng}` : 'GPS acquiring';
+        get().addAuditLog('GPS', 'INFO', 'iTAG Live GPS Ping Shared', mapLink);
+        get().addToast(`📍 Live GPS Pin captured: ${mapLink}`, 'info');
+      } else if (action === 'VOICE_LIZZY') {
+        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate([100, 60, 200]);
+        get().openLizzyCompanion('voice');
+        get().addToast('🎙️ Opening Lizzy AI Live Voice Companion...', 'info');
+      } else if (action === 'SIREN_ONLY') {
+        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate([400, 100, 400, 100, 400]);
+        get().addToast('📢 Deterrent Siren activated (no dispatch sent).', 'warn');
+        playTone(1180, 3.5, 'sawtooth');
+      } else if (action === 'CANCEL') {
+        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate([700]);
+        get().cancelSOS();
+        get().addToast('Disarmed: Active alert cancelled via button', 'info');
+      } else if (action === 'SAFETY_TIMEOUT') {
+        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate([100, 100, 100, 100, 100]);
+        get().startWatchMeTimer(config.safetyTimeoutMinutes);
+        get().addToast(`⏱️ Safety Walk Timeout active: ${config.safetyTimeoutMinutes} minutes`, 'info');
+      } else if (action === 'FIND_PHONE') {
+        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate([200, 100, 200, 100, 500]);
+        get().addToast('🔔 Find My Phone ringing...', 'info');
+        playTone(920, 3.5, 'triangle');
+      } else {
+        get().addToast(`iTAG (${label}) ignored — action set to Disabled.`, 'info');
+      }
+    };
+
+    if (isLongPress) {
+      executeAction(config.longPressAction || 'SILENT_PANIC', 'Long Hold');
+      return;
+    }
+
+    // 2. Aggregate presses within configurable multi-tap window
     webButtonPressCount++;
     if (webButtonPressTimer) {
       clearTimeout(webButtonPressTimer);
@@ -3850,59 +4753,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       webButtonPressCount = 0;
       webButtonPressTimer = null;
 
-      let action: string = config.singlePressAction;
+      let action: BleButtonAction = config.singlePressAction;
       if (count === 2) {
         action = config.doublePressAction;
-      } else if (count >= 3) {
+      } else if (count === 3) {
         action = config.triplePressAction;
+      } else if (count >= 4) {
+        action = config.quadPressAction || config.triplePressAction;
       }
 
-      get().addAuditLog('BLE', 'INFO', `BLE Button ${count} Click(s) Executing`, `Action: ${action} from ${sourceMac || 'Hardware'}`);
-
-      if (action === 'PANIC') {
-        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) {
-          navigator.vibrate([350, 150, 350]);
-        }
-        get().startMultiStagePanic(`Hardware trigger: BLE button (${count} press)`, 10);
-      } else if (action === 'SILENT_PANIC') {
-        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) {
-          navigator.vibrate([200]);
-        }
-        get().setSilenceAlerts(true);
-        get().startMultiStagePanic('Hardware trigger: Silent BLE alert', 10);
-      } else if (action === 'CANCEL') {
-        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) {
-          navigator.vibrate([700]);
-        }
-        get().cancelSOS();
-        get().addToast('Disarmed: Active alert cancelled via button', 'info');
-      } else if (action === 'SAFETY_TIMEOUT') {
-        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) {
-          navigator.vibrate([100, 100, 100, 100, 100]);
-        }
-        get().startWatchMeTimer(config.safetyTimeoutMinutes);
-        get().addToast(`⏱️ Safety Walk Timeout active: ${config.safetyTimeoutMinutes} minutes`, 'info');
-      } else if (action === 'FIND_PHONE') {
-        if (config.hapticFeedback && typeof navigator !== 'undefined' && navigator.vibrate) {
-          navigator.vibrate([200, 100, 200, 100, 500]);
-        }
-        get().addToast('🔔 Find My Phone ringing...', 'info');
-        try {
-          const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
-          const osc = audioCtx.createOscillator();
-          const gain = audioCtx.createGain();
-          osc.type = 'triangle';
-          osc.frequency.setValueAtTime(920, audioCtx.currentTime);
-          gain.gain.setValueAtTime(0.7, audioCtx.currentTime);
-          osc.connect(gain);
-          gain.connect(audioCtx.destination);
-          osc.start();
-          osc.stop(audioCtx.currentTime + 3.5);
-        } catch (e) {
-          console.warn('Audio tone error:', e);
-        }
-      }
-    }, 480);
+      executeAction(action, `${count}x Press`);
+    }, windowMs);
   },
 
   // Primary Cellular SIM Card Selection (Emergency Auto-Lock)

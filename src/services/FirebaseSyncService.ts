@@ -1,5 +1,5 @@
-import { collection, onSnapshot, query, where, doc, updateDoc } from 'firebase/firestore';
-import { db } from '../lib/firebase';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { auth, db } from '../lib/firebase';
 import { useAppStore } from '../utils/store';
 
 let firestoreUnsubscribe: (() => void) | null = null;
@@ -19,7 +19,7 @@ export const initFirebaseSync = () => {
     firestoreUnsubscribe = null;
   }
   
-  if (!state.currentUser?.id) return;
+  if (!state.currentUser?.id || !auth.currentUser) return;
   
   try {
     const q = query(collection(db, 'users'), where('orgCode', '==', state.currentUser.orgCode || ''));

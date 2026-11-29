@@ -128,12 +128,32 @@ public class EmergencyDispatchPlugin extends Plugin {
                 profileEditor.putLong("sl_lng", Double.doubleToRawLongBits(lng));
             }
             if (call.hasOption("ussdEnabled")) {
-                profileEditor.putBoolean("ussd_enabled", Boolean.TRUE.equals(call.getBoolean("ussdEnabled", false)));
+                profileEditor.putBoolean("ussd_enabled", Boolean.TRUE.equals(call.getBoolean("ussdEnabled", true)));
+            }
+            String pcmGateway = call.getString("pcmGateway");
+            if (pcmGateway != null && !pcmGateway.trim().isEmpty()) {
+                profileEditor.putString("pcm_gateway", pcmGateway.trim());
+            }
+            String offlineUssdMode = call.getString("offlineUssdMode");
+            if (offlineUssdMode != null && !offlineUssdMode.trim().isEmpty()) {
+                profileEditor.putString("offline_ussd_mode", offlineUssdMode.trim());
+            }
+            String reverseChargePrefix = call.getString("reverseChargePrefix");
+            if (reverseChargePrefix != null) {
+                profileEditor.putString("reverse_charge_prefix", reverseChargePrefix.trim());
+            }
+            if (call.hasOption("pcmCooldownMinutes")) {
+                Integer cd = call.getInt("pcmCooldownMinutes", 5);
+                profileEditor.putInt("pcm_cooldown_minutes", cd != null ? Math.max(0, Math.min(30, cd)) : 5);
             }
             String userPin = call.getString("userPin");
             if (userPin != null) profileEditor.putString("sl_user_pin", userPin);
             String duressPin = call.getString("duressPin");
             if (duressPin != null) profileEditor.putString("sl_duress_pin", duressPin);
+            if (call.getData().has("sosCountdownSeconds")) {
+                int cdSec = Math.max(0, Math.min(30, call.getInt("sosCountdownSeconds", 10)));
+                profileEditor.putInt("sos_countdown_seconds", cdSec);
+            }
             profileEditor.apply();
 
             JSArray contactsArr = call.getArray("contacts");
@@ -322,9 +342,12 @@ public class EmergencyDispatchPlugin extends Plugin {
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             EmergencyService.applyPreferredSim(getContext(), intent);
             getContext().startActivity(intent);
+            // Bring SafetyLink back on screen so active call stays in top notification chip
+            EmergencyService.bringSafetyLinkToFront(getContext(), 900L);
 
             JSObject ret = new JSObject();
             ret.put("dialed", true);
+            ret.put("stayedInForeground", true);
             call.resolve(ret);
         } catch (SecurityException se) {
             try {

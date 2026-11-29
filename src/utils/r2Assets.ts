@@ -8,12 +8,6 @@ import { Capacitor } from '@capacitor/core';
 const DEFAULT_API_ORIGIN = 'https://api.safetylink.online';
 
 export const resolveR2BaseOrigin = (): string => {
-  if (typeof window !== 'undefined' && !Capacitor.isNativePlatform()) {
-    const host = window.location.hostname;
-    if (host === 'localhost' || host === '127.0.0.1') {
-      return '';
-    }
-  }
   const envUrl = (import.meta as any).env?.VITE_API_URL;
   if (typeof envUrl === 'string' && envUrl.trim()) {
     return envUrl.trim().replace(/\/api\/?$/, '').replace(/\/+$/, '');
@@ -74,6 +68,56 @@ export async function fetchR2Assets(prefix = 'Safetylink/') {
   }
   return { success: false, assets: [] };
 }
+
+export async function loginR2Admin(email: string, password: string): Promise<{ ok: boolean; token?: string; error?: string }> {
+  const origins = [DEFAULT_API_ORIGIN, 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev'];
+  let lastError = 'Unable to reach SafetyLink API';
+  for (const origin of origins) {
+    try {
+      const res = await fetch(`${origin}/api/admin/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: email.trim(), password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.token) {
+        return { ok: true, token: data.token };
+      }
+      lastError = data?.error || `HTTP ${res.status}`;
+      if (res.status === 401 || res.status === 429) break;
+    } catch (e: any) {
+      lastError = e?.message || lastError;
+    }
+  }
+  return { ok: false, error: lastError };
+}
+
+export async function deleteR2Asset(key: string, adminToken: string): Promise<{ ok: boolean; error?: string }> {
+  const origins = [DEFAULT_API_ORIGIN, 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev'];
+  let lastError = 'Failed to delete asset from R2';
+  for (const origin of origins) {
+    try {
+      const res = await fetch(`${origin}/api/r2/delete`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ key }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.ok) {
+        return { ok: true };
+      }
+      lastError = data?.error || `HTTP ${res.status}`;
+      if (res.status === 401 || res.status === 403) break;
+    } catch (e: any) {
+      lastError = e?.message || lastError;
+    }
+  }
+  return { ok: false, error: lastError };
+}
+
 
 export const R2_MEDIA = {
   // Brand & Architecture Diagrams

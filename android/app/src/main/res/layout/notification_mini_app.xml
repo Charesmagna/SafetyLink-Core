@@ -14,11 +14,19 @@
         android:gravity="center_vertical"
         android:layout_marginBottom="8dp">
 
+        <ImageView
+            android:layout_width="18dp"
+            android:layout_height="18dp"
+            android:layout_marginEnd="6dp"
+            android:src="@mipmap/ic_launcher"
+            android:scaleType="fitCenter"
+            android:contentDescription="SafetyLink Logo" />
+
         <TextView
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="🛡️ SAFETYLINK SENTINEL"
+            android:text="SAFETYLINK SENTINEL"
             android:textColor="#38bdf8"
             android:textSize="11sp"
             android:textStyle="bold"

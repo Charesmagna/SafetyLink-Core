@@ -3,9 +3,12 @@ import { NativeDispatchService } from '../services/NativeDispatchService';
 import { useAppStore } from '../utils/store';
 import { motion, AnimatePresence } from 'motion/react';
 import { SafetyLinkLogo } from './SafetyLinkLogo';
+import { SLShieldLogo } from './SLShieldLogo';
 import { Lock, ShieldAlert, X, AlertTriangle, Volume2, VolumeX, Video } from 'lucide-react';
 import { DistressVideoStream } from './DistressVideoStream';
+import { useEditorialStore } from '../utils/editorialStore';
 
+const KLEVA_LOGO_URL = '/media/kleva_logo/IMG_20260703_235254.svg';
 
 export const PanicButton: React.FC = () => {
   
@@ -13,14 +16,59 @@ export const PanicButton: React.FC = () => {
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState(false);
   const [showDistressVideo, setShowDistressVideo] = useState(false);
+  const [showZeroLinkHint, setShowZeroLinkHint] = useState(false);
+  const [klevaLogoErr, setKlevaLogoErr] = useState(false);
 
   
   const { 
     activeSOSState, attemptCancelSOS, drillMode, 
     panicCountdown, startMultiStagePanic, auditLogs,
     watchMeTimerSeconds, startWatchMeTimer, cancelWatchMeTimer,
-    silenceAlerts, setSilenceAlerts
+    silenceAlerts, setSilenceAlerts,
+    dispatchSettings, setDispatchSettings, customBackendUrl
   } = useAppStore();
+  const editorialApk = useEditorialStore((s) => s.apk);
+
+  const [realOnline, setRealOnline] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const probe = async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (alive) setRealOnline(false);
+        return;
+      }
+      const base = (customBackendUrl || '').trim().replace(/\/+$/, '');
+      const urls = base
+        ? [`${base}/api/health`, '/api/health', 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/api/health']
+        : ['/api/health', 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/api/health'];
+      for (const u of urls) {
+        const ctrl = new AbortController();
+        const t = window.setTimeout(() => ctrl.abort(), 2500);
+        try {
+          const r = await fetch(u, { method: 'GET', cache: 'no-store', signal: ctrl.signal });
+          window.clearTimeout(t);
+          if (r.ok) {
+            if (alive) setRealOnline(true);
+            return;
+          }
+        } catch {
+          window.clearTimeout(t);
+        }
+      }
+      if (alive) setRealOnline(false);
+    };
+    probe();
+    const id = window.setInterval(probe, 30000);
+    window.addEventListener('online', probe);
+    window.addEventListener('offline', probe);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+      window.removeEventListener('online', probe);
+      window.removeEventListener('offline', probe);
+    };
+  }, [customBackendUrl]);
   
   const [showWatchMe, setShowWatchMe] = useState(false);
   const [watchMeMinutes, setWatchMeMinutes] = useState(30);
@@ -98,12 +146,14 @@ export const PanicButton: React.FC = () => {
       <div className="text-center mb-6 relative z-10">
         <div className="flex items-center justify-center gap-2 mb-2">
           <h3 className="text-xs font-black uppercase text-slate-400 tracking-[0.25em] font-display">
-            {activeSOSState !== 'IDLE' ? "TRANSMITTING DISTRESS SIGNAL" : "MISSION-CONTROL SOS ACTUATOR"}
+            {activeSOSState !== 'IDLE'
+              ? (editorialApk.sosHoldText || "TRANSMITTING DISTRESS SIGNAL")
+              : (editorialApk.statusTag || "MISSION-CONTROL SOS ACTUATOR")}
           </h3>
         </div>
         <p className="text-[11px] text-slate-400 max-w-[300px] mx-auto leading-relaxed">
           {activeSOSState === 'IDLE' 
-            ? "Depress and hold central beacon for 1.5s to initiate sequential security escalation chain." 
+            ? (editorialApk.offlineFallbackNotice || "Depress and hold central beacon for 1.5s to initiate sequential security escalation chain.") 
             : "Emergency beacon actively transmitting real-time coordinates & ambient diagnostics."}
         </p>
       </div>
@@ -463,47 +513,136 @@ export const PanicButton: React.FC = () => {
         </div>
       </div>
 
-      {/* Drill toggle block */}
-      <div className="flex items-center justify-between w-full mt-5 pt-4 border-t border-slate-800/40 relative z-10">
-        <div className="flex flex-col text-left">
-          <span className="text-xs font-bold text-slate-300 font-display">
-            {drillMode ? "SANDBOX SIMULATOR" : "LIVE SECURITY ARMED"}
-          </span>
-          <span className="text-[10px] text-slate-500 mt-0.5 font-mono">
-            {drillMode ? "Simulated escalation nodes" : "Sequential escalation chain active"}
-          </span>
-        </div>
-        <div className="flex items-center gap-2">
-          {activeSOSState === 'IDLE' && panicCountdown === null && (
+      {/* Compact Mission Control Strip — Uncluttered for Instant Panic Access */}
+      <div className="w-full mt-4 pt-3.5 border-t border-slate-800/40 relative z-10 space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-col text-left min-w-0">
+            <span className="text-xs font-bold text-slate-300 font-display truncate">
+              {drillMode ? "SANDBOX SIMULATOR" : "LIVE SECURITY ARMED"}
+            </span>
+            <span className="text-[10px] text-slate-500 mt-0.5 font-mono truncate">
+              {realOnline === false
+                ? dispatchSettings?.ussdEnabled !== false
+                  ? "Offline · ZeroLink USSD ready (FCM + SMS)"
+                  : "Offline · Tap ZeroLink for free relay"
+                : dispatchSettings?.ussdEnabled !== false
+                ? "ZeroLink armed · Free offline FCM + SMS"
+                : drillMode
+                ? "Simulated escalation nodes"
+                : "Sequential escalation chain active"}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {/* Compact Self-Flashing SIM Card Toggle (icon only, no circle, no text) */}
             <button
-              onClick={() => startMultiStagePanic("Manual fast-tap testing alert")}
-              className="px-2.5 py-1.5 bg-red-950/40 hover:bg-red-900 border border-red-500/20 rounded-full text-[8px] font-mono font-bold text-red-400 uppercase tracking-wider"
+              type="button"
+              data-testid="mission-control-ussd-toggle"
+              aria-label={dispatchSettings?.ussdEnabled !== false ? 'Offline SIM Relay Armed' : 'Offline SIM Relay Off'}
+              onClick={() => {
+                const nextEnabled = !(dispatchSettings?.ussdEnabled !== false);
+                setDispatchSettings({ ussdEnabled: nextEnabled, preferFcmOnline: true });
+                setShowZeroLinkHint(true);
+                window.setTimeout(() => setShowZeroLinkHint(false), 4500);
+                useAppStore.getState().addToast(
+                  nextEnabled
+                    ? 'Offline SIM Relay Activated — Free zero-airtime USSD triggers loud FCM alarm + SMS.'
+                    : 'Offline SIM Relay Off — Tap the SIM icon anytime to re-enable.',
+                  nextEnabled ? 'success' : 'warn'
+                );
+              }}
+              title={
+                dispatchSettings?.ussdEnabled !== false
+                  ? 'Offline SIM Relay Active: Free zero-airtime USSD sends loud FCM alarm + SMS. Tap to toggle.'
+                  : 'Offline SIM Relay Off: Tap to activate free zero-airtime offline emergency alerts.'
+              }
+              className={`px-2.5 py-1.5 rounded-full flex items-center justify-center border transition-all duration-300 cursor-pointer ${
+                dispatchSettings?.ussdEnabled !== false
+                  ? realOnline === false
+                    ? 'bg-amber-500/15 border-amber-400/50 text-amber-300 shadow-[0_0_12px_rgba(245,158,11,0.3)]'
+                    : 'bg-emerald-500/15 border-emerald-400/45 text-emerald-300 shadow-[0_0_12px_rgba(16,185,129,0.25)]'
+                  : 'bg-slate-900/60 border-red-500/35 text-red-400/75 hover:border-red-400/60 hover:text-red-300'
+              }`}
             >
-              ⏳ Test 5s
+              <svg
+                className={`w-4 h-4 shrink-0 ${
+                  dispatchSettings?.ussdEnabled !== false
+                    ? 'animate-[pulse_1.1s_ease-in-out_infinite]'
+                    : 'opacity-70'
+                }`}
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="M7 2h7l5 5v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z" />
+                <rect x="9" y="12" width="6" height="6" rx="1" />
+                <path d="M12 12v6M9 15h6" />
+              </svg>
             </button>
-          )}
-          <button
-            onClick={() => useAppStore.getState().toggleDrillMode()}
-            className={`px-3.5 py-1.5 rounded-full text-[9px] font-mono font-bold tracking-wider border uppercase transition-all duration-300 ${
-              drillMode
-                ? 'bg-slate-800/60 text-amber-400 border-amber-500/20 hover:bg-slate-800 hover:border-amber-400/40'
-                : 'bg-red-950/20 text-red-400 border-red-500/20 hover:bg-red-950/40 hover:border-red-500/40'
-            }`}
-          >
-            {drillMode ? "DRILL TEST" : "LIVE PROTOCOL"}
-          </button>
-          <button
-            onClick={() => setSilenceAlerts(!silenceAlerts)}
-            className={`px-3 py-1.5 rounded-full flex items-center justify-center border transition-all duration-300 ${
-              silenceAlerts 
-                ? 'bg-amber-500/10 border-amber-500/20 text-amber-400'
-                : 'bg-slate-900/40 border-slate-800 text-slate-500'
-            }`}
-            title={silenceAlerts ? "Silent Alerts Active" : "Audible Alerts Active"}
-          >
-            {silenceAlerts ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
-          </button>
+
+            {/* Kleva AI Logo Icon — Launches Kleva AI Companion */}
+            <button
+              type="button"
+              data-testid="mission-control-kleva-btn"
+              aria-label="Open Kleva AI Assistant"
+              title="Kleva AI — Voice & Safety Companion"
+              onClick={() => useAppStore.getState().openLizzyCompanion('chat')}
+              className="px-2 py-1 rounded-full flex items-center justify-center border bg-slate-950/75 border-emerald-400/40 hover:bg-emerald-500/15 hover:border-emerald-400/70 shadow-[0_0_12px_rgba(16,185,129,0.2)] transition-all duration-300 cursor-pointer"
+            >
+              {!klevaLogoErr ? (
+                <img
+                  src={KLEVA_LOGO_URL}
+                  alt="Kleva AI"
+                  onError={() => setKlevaLogoErr(true)}
+                  className="w-5 h-5 object-contain"
+                />
+              ) : (
+                <SLShieldLogo className="w-5 h-5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => useAppStore.getState().toggleDrillMode()}
+              className={`px-3 py-1.5 rounded-full text-[9px] font-mono font-bold tracking-wider border uppercase transition-all duration-300 ${
+                drillMode
+                  ? 'bg-slate-800/60 text-amber-400 border-amber-500/20 hover:bg-slate-800 hover:border-amber-400/40'
+                  : 'bg-red-950/20 text-red-400 border-red-500/20 hover:bg-red-950/40 hover:border-red-500/40'
+              }`}
+            >
+              {drillMode ? "DRILL" : "LIVE"}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setSilenceAlerts(!silenceAlerts)}
+              className={`px-2.5 py-1.5 rounded-full flex items-center justify-center border transition-all duration-300 ${
+                silenceAlerts 
+                  ? 'bg-amber-500/10 border-amber-500/20 text-amber-400'
+                  : 'bg-slate-900/40 border-slate-800 text-slate-500'
+              }`}
+              title={silenceAlerts ? "Silent Alerts Active" : "Audible Alerts Active"}
+            >
+              {silenceAlerts ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+            </button>
+          </div>
         </div>
+
+        {/* Tiny auto-dismissing description chip when ZeroLink is toggled or offline */}
+        {(showZeroLinkHint || realOnline === false) && (
+          <div className={`px-2.5 py-1.5 rounded-lg border text-[9.5px] font-mono text-left leading-snug ${
+            dispatchSettings?.ussdEnabled !== false
+              ? 'bg-emerald-950/40 border-emerald-500/25 text-emerald-300'
+              : 'bg-amber-950/40 border-amber-500/25 text-amber-300'
+          }`}>
+            {dispatchSettings?.ussdEnabled !== false
+              ? 'ZeroLink Activated: Zero-airtime / zero-data SIM relay automatically dials Please Call Me to trigger loud FCM alarm + SMS.'
+              : 'ZeroLink Off: Tap ZeroLink above if you want free zero-airtime offline emergency alerts.'}
+          </div>
+        )}
       </div>
 
 

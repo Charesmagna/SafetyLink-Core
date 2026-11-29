@@ -19,6 +19,10 @@ const config: CapacitorConfig = {
     ]
   },
   plugins: {
+    FirebaseAuthentication: {
+      skipNativeAuth: false,
+      providers: ['google.com'],
+    },
     SplashScreen: {
       launchShowDuration: 0,
       launchAutoHide: true,
@@ -27,8 +31,8 @@ const config: CapacitorConfig = {
       splashImmersive: true,
     },
     LocalNotifications: {
-      smallIcon: 'ic_stat_name',
-      iconColor: '#0066cc',
+      smallIcon: 'ic_stat_safetylink',
+      iconColor: '#10b981',
       sound: 'beep.wav',
     },
   },

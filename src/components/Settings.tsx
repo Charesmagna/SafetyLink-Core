@@ -5,9 +5,27 @@ import { motion } from 'motion/react';
 import { translate } from '../utils/translations';
 import { SafetyLinkLogo } from './SafetyLinkLogo';
 import { biometricService } from '../services/BiometricService';
-import { NativeDispatchService } from '../services/NativeDispatchService';
+import { NativeDispatchService, SafetyLinkEmergency } from '../services/NativeDispatchService';
 import { resolveUssdCode, firePleaseCallMe } from '../services/pcmTrigger';
+import { syncProfile } from '../services/ProfileSync';
 import { HikvisionCameraManager } from './HikvisionCameraManager';
+import { PopiaLegalModal } from './PopiaLegalModal';
+import { QrContactLinker } from './QrContactLinker';
+import type { BleButtonAction } from '../utils/store';
+
+const BLE_ACTION_OPTIONS: { value: BleButtonAction; label: string }[] = [
+  { value: 'PANIC', label: '🚨 Emergency SOS (Countdown)' },
+  { value: 'INSTANT_PANIC', label: '⚡ Instant SOS (0s, Immediate Dispatch)' },
+  { value: 'SILENT_PANIC', label: '🔕 Silent Stealth SOS (No Siren)' },
+  { value: 'CHECK_IN_SAFE', label: '✅ Check-In Safe (Notify & Clear Timer)' },
+  { value: 'SHARE_GPS_PING', label: '📍 Share Live GPS Pin Snapshot' },
+  { value: 'SAFETY_TIMEOUT', label: '⏱️ Start Safety Walk Timer' },
+  { value: 'FIND_PHONE', label: '🔔 Find My Phone (Max-Volume Ring)' },
+  { value: 'VOICE_LIZZY', label: '🎙️ Open Kleva / Lizzy AI Live Voice' },
+  { value: 'SIREN_ONLY', label: '📢 Audible Deterrent Siren Only' },
+  { value: 'CANCEL', label: '🛡️ Cancel / Disarm Active SOS' },
+  { value: 'DISABLED', label: '⚪ Disabled (Ignore Press)' },
+];
 
 export const Settings: React.FC = () => {
   const { 
@@ -26,6 +44,8 @@ export const Settings: React.FC = () => {
     setSilenceAlerts,
     globalTheme,
     setGlobalTheme,
+    displaySettings,
+    setDisplaySettings,
     decoyActive,
     setDecoyActive,
     decoyCode,
@@ -36,6 +56,8 @@ export const Settings: React.FC = () => {
     setFloatingWidgetDeployed,
     floatingWidgetSize,
     setFloatingWidgetSize,
+    showKlevaFloatingIcon,
+    setShowKlevaFloatingIcon,
     dispatchSettings,
     setDispatchSettings,
     dispatchLogs,
@@ -53,8 +75,76 @@ export const Settings: React.FC = () => {
     unlockMethod,
     setUnlockMethod
   } = useAppStore();
+  const [showPopiaModal, setShowPopiaModal] = useState(false);
 
-  const [activeSection, setActiveSection] = useState<'ALL' | 'DISPATCH' | 'SECURITY' | 'HARDWARE' | 'PRIVACY'>('ALL');
+  type SettingsCategory = 'DISPATCH' | 'CONTACTS' | 'HARDWARE' | 'APPEARANCE' | 'SECURITY' | 'ADVANCED';
+  const [activeSection, setActiveSection] = useState<SettingsCategory>('DISPATCH');
+  const [settingsSearch, setSettingsSearch] = useState('');
+  const [showCategoryGuide, setShowCategoryGuide] = useState(false);
+
+  const showBlock = (category: SettingsCategory, keywords: string): boolean => {
+    const q = settingsSearch.trim().toLowerCase();
+    if (!q) return activeSection === category;
+    return `${category} ${keywords}`.toLowerCase().includes(q);
+  };
+
+  const CATEGORY_META: {
+    id: SettingsCategory;
+    label: string;
+    short: string;
+    icon: string;
+    guide: string;
+  }[] = [
+    {
+      id: 'DISPATCH',
+      label: 'Emergency & Dispatch',
+      short: 'Dispatch',
+      icon: '🚨',
+      guide:
+        'Native SMS and Native Voice Call are mandatory whenever contacts are configured. Enable Zero-Airtime USSD Relay here (or on Mission Control) so offline triggers dial Please Call Me before the voice call and fire FCM + SMS from the gateway.',
+    },
+    {
+      id: 'CONTACTS',
+      label: 'Contacts & Org',
+      short: 'Contacts',
+      icon: '🔗',
+      guide:
+        'Link emergency contacts instantly via 1-Way or 2-Way QR scan, or connect your account to a Campus, Estate, or Armed Response Organization ID.',
+    },
+    {
+      id: 'HARDWARE',
+      label: 'Hardware & IoT',
+      short: 'Hardware',
+      icon: '🔘',
+      guide:
+        'Map single, double, triple, and long presses on Bluetooth iTAG panic buttons, link Hikvision/ONVIF site cameras, and configure fleet or aerial drone integrations.',
+    },
+    {
+      id: 'APPEARANCE',
+      label: 'Appearance & Alerts',
+      short: 'Display',
+      icon: '🎨',
+      guide:
+        'Switch between unified Light Mode, Deep Navy Dark Mode, or System Auto, adjust screen-fit text scaling, and tune Crime Hotspot proximity warnings and entry chimes.',
+    },
+    {
+      id: 'SECURITY',
+      label: 'Security & Survival',
+      short: 'Security',
+      icon: '🛡️',
+      guide:
+        'Manage Safe & Duress PINs, Decoy Calculator disguise, lock-screen wake permissions, battery killer exemption, Cloudflare Private DNS, and POPIA privacy rights.',
+    },
+    {
+      id: 'ADVANCED',
+      label: 'Diagnostics & System',
+      short: 'System',
+      icon: '🧪',
+      guide:
+        'Run live SMS/USSD/FCM gateway tests, inspect native dispatch and audit logs, configure personal Twilio credentials, and check for OTA SafetyLink APK updates.',
+    },
+  ];
+  const activeCategoryMeta = CATEGORY_META.find((c) => c.id === activeSection) || CATEGORY_META[0];
   const [screenWakeLockEnabled, setScreenWakeLockEnabled] = useState<boolean>(() => {
     try { return localStorage.getItem('sl_screen_wake_lock') !== 'false'; } catch { return true; }
   });
@@ -67,6 +157,169 @@ export const Settings: React.FC = () => {
   const [isAuthenticatingPin, setIsAuthenticatingPin] = useState(false);
   const [isTestingUssd, setIsTestingUssd] = useState(false);
   const [testClicks, setTestClicks] = useState(0);
+
+  // Live SMS / USSD / FCM Diagnostics & Test Trigger Console
+  const [liveTestPhone, setLiveTestPhone] = useState<string>(() => currentUser?.phone || '065 830 7216');
+  const [liveTestSmsOnly, setLiveTestSmsOnly] = useState<boolean>(true);
+  const [isSendingLiveTest, setIsSendingLiveTest] = useState<boolean>(false);
+  const [isSendingFcmTest, setIsSendingFcmTest] = useState<boolean>(false);
+  const [isSyncingFcm, setIsSyncingFcm] = useState<boolean>(false);
+  const [liveTestResult, setLiveTestResult] = useState<any>(null);
+  const [isCheckingHealth, setIsCheckingHealth] = useState<boolean>(false);
+  const [providerHealth, setProviderHealth] = useState<any>(null);
+
+  const getDiagnosticsBaseUrl = () =>
+    (useAppStore.getState().customBackendUrl || 'https://api.safetylink.online').replace(/\/+$/, '');
+
+  const handleCheckGatewayHealth = async () => {
+    setIsCheckingHealth(true);
+    try {
+      const base = getDiagnosticsBaseUrl();
+      const targetPhone = (liveTestPhone || currentUser?.phone || '').trim();
+      const [provRes, pcmRes, tokenStatusRes, nativeFcmRes] = await Promise.all([
+        fetch(`${base}/api/health/providers`).then(r => r.json()).catch(() => null),
+        fetch(`${base}/api/pcm/gateway`).then(r => r.json()).catch(() => null),
+        targetPhone
+          ? fetch(`${base}/api/device/token/status?phone=${encodeURIComponent(targetPhone)}`).then(r => r.json()).catch(() => null)
+          : Promise.resolve(null),
+        Capacitor.isNativePlatform()
+          ? SafetyLinkEmergency.getFcmStatus().catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      setProviderHealth({
+        providers: provRes,
+        pcmGateway: pcmRes?.number || null,
+        tokenStatus: tokenStatusRes,
+        nativeFcm: nativeFcmRes,
+        checkedAt: Date.now(),
+      });
+      useAppStore.getState().addToast('Live gateway & FCM registration diagnostics refreshed.', 'success');
+    } catch (err: any) {
+      useAppStore.getState().addToast(`Health check failed: ${err?.message || err}`, 'error');
+    } finally {
+      setIsCheckingHealth(false);
+    }
+  };
+
+  const handleSyncProfileAndFcm = async () => {
+    setIsSyncingFcm(true);
+    try {
+      await syncProfile(true);
+      await handleCheckGatewayHealth();
+      useAppStore.getState().addToast('Profile, emergency contacts, and FCM device registration synced.', 'success');
+    } catch (err: any) {
+      useAppStore.getState().addToast(`Profile/FCM sync failed: ${err?.message || err}`, 'error');
+    } finally {
+      setIsSyncingFcm(false);
+    }
+  };
+
+  const handleSendRealFcmRingTest = async () => {
+    const cleanTarget = liveTestPhone.trim();
+    if (!cleanTarget) {
+      useAppStore.getState().addToast('Enter a target emergency contact phone number to ring.', 'warn');
+      return;
+    }
+    setIsSendingFcmTest(true);
+    setLiveTestResult(null);
+    try {
+      const store = useAppStore.getState();
+      const base = getDiagnosticsBaseUrl();
+      const loc = store.userLocation;
+      const res = await fetch(`${base}/api/fcm/test-ring`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phone: cleanTarget,
+          callerName: currentUser?.fullName || 'SafetyLink FCM Ring Test',
+          callerNumber: currentUser?.phone || cleanTarget,
+          lat: loc?.lat,
+          lng: loc?.lng,
+          location: 'Real FCM Data-Only Loud Alarm Verification',
+        }),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      const mappedResults = Array.isArray(data.results)
+        ? data.results.map((r: any, idx: number) => ({
+            channel: 'FCM_LOUD_ALARM',
+            provider: `FCM Device #${idx + 1}`,
+            to: data.phone || cleanTarget,
+            ok: Boolean(r.ok),
+            status: r.status || (r.error ? String(r.error) : ''),
+          }))
+        : [];
+      setLiveTestResult({
+        httpStatus: res.status,
+        ok: Boolean(data.ok),
+        message: data.ok
+          ? `Real HIGH-priority data-only FCM alarm accepted by Firebase for ${data.registeredDevices || 1} device(s) on ${data.phone || cleanTarget}.`
+          : data.error || 'FCM test ring failed',
+        error: data.ok ? undefined : data.error,
+        results: mappedResults,
+        sentAt: Date.now(),
+      });
+      store.addAuditLog(
+        'DISPATCH',
+        data.ok ? 'INFO' : 'WARN',
+        `Real FCM Ring Test -> ${cleanTarget}`,
+        `HTTP ${res.status} • Devices: ${data.registeredDevices ?? 0}`
+      );
+      store.addToast(
+        data.ok
+          ? `Real FCM loud alarm sent to ${data.phone || cleanTarget}!`
+          : (data.error || `FCM test returned HTTP ${res.status}`),
+        data.ok ? 'success' : 'warn'
+      );
+    } catch (err: any) {
+      setLiveTestResult({ ok: false, error: err?.message || String(err), sentAt: Date.now() });
+      useAppStore.getState().addToast(`Real FCM test failed: ${err?.message || err}`, 'error');
+    } finally {
+      setIsSendingFcmTest(false);
+    }
+  };
+
+  const handleSendLiveTestTrigger = async () => {
+    const cleanTarget = liveTestPhone.trim();
+    if (!cleanTarget) {
+      useAppStore.getState().addToast('Enter a target phone number to test.', 'warn');
+      return;
+    }
+    setIsSendingLiveTest(true);
+    setLiveTestResult(null);
+    try {
+      const store = useAppStore.getState();
+      const base = getDiagnosticsBaseUrl();
+      const loc = store.userLocation;
+      const payload = {
+        callerName: currentUser?.fullName || 'SafetyLink Diagnostic Test',
+        callerNumber: cleanTarget,
+        lat: loc?.lat,
+        lng: loc?.lng,
+        description: 'SafetyLink Settings Live SMS/FCM Trigger Diagnostic Test',
+        emergencyContacts: [{ name: 'Live Diagnostic Target', phone: cleanTarget }],
+        skipVoiceTo: liveTestSmsOnly ? [cleanTarget, '+27739441222'] : [],
+      };
+      const res = await fetch(`${base}/api/panic`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+      setLiveTestResult({ httpStatus: res.status, ...data, sentAt: Date.now() });
+      store.addAuditLog('DISPATCH', data.ok ? 'INFO' : 'WARN', `Live Test Trigger -> ${cleanTarget}`, `HTTP ${res.status} • Channels: ${(data.results || []).length}`);
+      store.addToast(
+        data.ok
+          ? `Live test alert dispatched to ${cleanTarget}!`
+          : `Test returned HTTP ${res.status}. Inspect channel results below.`,
+        data.ok ? 'success' : 'warn'
+      );
+    } catch (err: any) {
+      setLiveTestResult({ ok: false, error: err?.message || String(err), sentAt: Date.now() });
+      useAppStore.getState().addToast(`Live test failed: ${err?.message || err}`, 'error');
+    } finally {
+      setIsSendingLiveTest(false);
+    }
+  };
 
   useEffect(() => {
     loadSimCards();
@@ -183,52 +436,423 @@ export const Settings: React.FC = () => {
         </div>
       </div>
 
-      {/* Section Filter Navigation */}
-      <div className="flex flex-wrap gap-1.5 mt-3 relative z-10 font-mono">
-        {([
-          { id: 'ALL', label: 'All' },
-          { id: 'DISPATCH', label: 'Dispatch' },
-          { id: 'SECURITY', label: 'Security' },
-          { id: 'HARDWARE', label: 'BLE & Fleet' },
-          { id: 'PRIVACY', label: 'Privacy & OS' }
-        ] as const).map(sec => (
-          <button
-            key={sec.id}
-            type="button"
-            onClick={() => setActiveSection(sec.id)}
-            className={`px-2.5 py-1 rounded-lg text-[8.5px] font-bold uppercase tracking-wider border transition-all ${
-              activeSection === sec.id
-                ? 'bg-emerald-600 border-emerald-500 text-white'
-                : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            {sec.label}
-          </button>
-        ))}
+      {/* Universal 6-Category Searchable Settings Navigation */}
+      <div className="mt-3 space-y-3 relative z-10">
+        {/* Instant Search Input */}
+        <div className="relative">
+          <input
+            type="text"
+            value={settingsSearch}
+            onChange={(e) => setSettingsSearch(e.target.value)}
+            placeholder="Search any setting (e.g. countdown, USSD, QR, PIN, theme, BLE, SIM, Twilio)..."
+            data-testid="settings-search-input"
+            className="w-full px-3.5 py-2.5 pr-9 rounded-xl text-xs bg-white dark:bg-[#071124] border border-slate-300 dark:border-slate-800 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:border-emerald-500 transition-colors"
+          />
+          {settingsSearch && (
+            <button
+              type="button"
+              onClick={() => setSettingsSearch('')}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+            >
+              ✕
+            </button>
+          )}
+        </div>
+
+        {/* 6 Clean Category Tabs */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5" role="tablist" aria-label="Settings Categories">
+          {CATEGORY_META.map((sec) => {
+            const isSelected = !settingsSearch.trim() && activeSection === sec.id;
+            return (
+              <button
+                key={sec.id}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                data-testid={`settings-tab-${sec.id.toLowerCase()}`}
+                onClick={() => {
+                  setSettingsSearch('');
+                  setActiveSection(sec.id);
+                  setShowCategoryGuide(false);
+                }}
+                className={`flex items-center gap-2 px-3 py-2 rounded-xl text-[11px] font-bold border text-left transition-all ${
+                  isSelected
+                    ? 'bg-emerald-600 border-emerald-500 text-white shadow-sm'
+                    : 'bg-white dark:bg-slate-950/70 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-emerald-500/50'
+                }`}
+              >
+                <span className="text-sm leading-none">{sec.icon}</span>
+                <span className="truncate">{sec.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Collapsible Category Guide (reduces clutter while keeping complete guidance 1 tap away) */}
+        {!settingsSearch.trim() ? (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#071124]/80 px-3 py-2 text-left">
+            <button
+              type="button"
+              onClick={() => setShowCategoryGuide((v) => !v)}
+              className="w-full flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-700 dark:text-slate-300"
+            >
+              <span className="flex items-center gap-1.5">
+                <span>{activeCategoryMeta.icon}</span>
+                <span>{activeCategoryMeta.label} Guide</span>
+              </span>
+              <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400">
+                {showCategoryGuide ? 'Hide ▲' : 'How it works ▼'}
+              </span>
+            </button>
+            {showCategoryGuide && (
+              <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-2 leading-relaxed border-t border-slate-200 dark:border-slate-800 pt-2">
+                {activeCategoryMeta.guide}
+              </p>
+            )}
+          </div>
+        ) : (
+          <div className="flex items-center justify-between px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 text-[11px] text-emerald-800 dark:text-emerald-300">
+            <span>Showing all settings matching &ldquo;<strong>{settingsSearch}</strong>&rdquo;</span>
+            <button
+              type="button"
+              onClick={() => setSettingsSearch('')}
+              className="font-bold underline ml-2"
+            >
+              Clear
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* App Preferences */}
-      {(activeSection === 'ALL' || activeSection === 'PRIVACY') && (
-      <>
-      <div className="space-y-3 text-left mt-4 relative z-10 font-mono">
-        <h4 className="text-[9px] font-bold text-slate-500 uppercase tracking-widest font-display">
-          🎨 THEME &amp; APP PREFERENCES
-        </h4>
-        <div className="bg-slate-950/40 border border-slate-900 rounded-2xl p-4 flex items-center justify-between">
-          <div>
-            <div className="text-xs font-bold text-slate-200">Global Theme</div>
-            <div className="text-[10px] text-slate-500">Switch to Light Mode for high-contrast outdoors</div>
+      {/* App Preferences: Display, Theme & Crime Hotspot Proximity Alerts */}
+      {showBlock('APPEARANCE', 'display theme light dark navy auto screen fit density text scale high contrast reduced motion crime hotspot proximity alerts chime sound') && (
+      <div className="space-y-3 text-left mt-4 relative z-10">
+        <div className="flex items-center justify-between">
+          <h4 className="text-[11px] font-bold text-slate-600 dark:text-slate-400 tracking-wide">
+            Display, Theme &amp; Screen-Fit Accessibility
+          </h4>
+          <span className="text-[10px] font-mono text-slate-500 tabular-nums">
+            {typeof window !== 'undefined' ? `${window.innerWidth}×${window.innerHeight}px` : 'Auto'}
+          </span>
+        </div>
+
+        <div className="bg-white dark:bg-[#0d1b34] border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-4 shadow-sm">
+          {/* Theme Mode (Light Collage / Deep Navy Dark / System Auto) */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-900 dark:text-slate-100">Platform Theme</span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">Synced across APK, EXE &amp; Web</span>
+            </div>
+            <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-[#071124]">
+              {([
+                { id: 'light', label: 'Light' },
+                { id: 'dark', label: 'Deep Navy' },
+                { id: 'system', label: 'Auto' },
+              ] as const).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setDisplaySettings({ themeMode: opt.id })}
+                  className={`py-2 text-xs font-semibold rounded-lg transition-colors ${
+                    displaySettings.themeMode === opt.id
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
-          <button 
-            onClick={() => setGlobalTheme(globalTheme === 'dark' ? 'light' : 'dark')}
-            className={`px-3 py-1.5 rounded-xl text-[10px] font-bold border transition-colors ${globalTheme === 'light' ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' : 'bg-slate-800 text-slate-300 border-slate-700 hover:bg-slate-700'}`}
-          >
-            {globalTheme === 'light' ? 'LIGHT (ENABLED)' : 'TACTICAL DARK'}
-          </button>
+
+          {/* Screen Fit & Auto-Detection */}
+          <div className="space-y-1.5 pt-3 border-t border-slate-200 dark:border-slate-800">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-900 dark:text-slate-100">Screen Fit &amp; Density</span>
+              <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-medium">Prevents phone cropping</span>
+            </div>
+            <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-[#071124]">
+              {([
+                { id: 'auto', label: 'Auto-Fit' },
+                { id: 'compact', label: 'Compact' },
+                { id: 'standard', label: 'Standard' },
+                { id: 'spacious', label: 'Spacious' },
+              ] as const).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setDisplaySettings({ screenFit: opt.id })}
+                  className={`py-2 text-[11px] font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                    displaySettings.screenFit === opt.id
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Text Scale */}
+          <div className="space-y-1.5 pt-3 border-t border-slate-200 dark:border-slate-800">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-900 dark:text-slate-100">Text Size Scale</span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">{Math.round(displaySettings.textScale * 100)}%</span>
+            </div>
+            <div className="grid grid-cols-4 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-[#071124]">
+              {([
+                { v: 0.9, label: 'Small (90%)' },
+                { v: 1, label: 'Default' },
+                { v: 1.12, label: 'Large' },
+                { v: 1.25, label: 'XL (125%)' },
+              ] as const).map((opt) => (
+                <button
+                  key={opt.v}
+                  type="button"
+                  onClick={() => setDisplaySettings({ textScale: opt.v })}
+                  className={`py-2 text-[11px] font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                    displaySettings.textScale === opt.v
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Accessibility & Safety Feed Proximity Advisory Toggles */}
+          <div className="space-y-2.5 pt-3 border-t border-slate-200 dark:border-slate-800">
+            {([
+              {
+                key: 'oneHandedReach',
+                title: 'One-Handed Panic Reach',
+                desc: 'Positions the SOS trigger lower in the thumb zone for tall screens',
+                value: displaySettings.oneHandedReach,
+              },
+              {
+                key: 'highContrast',
+                title: 'High-Contrast Outlines',
+                desc: 'Sharper borders and focus rings for outdoor sunlight legibility',
+                value: displaySettings.highContrast,
+              },
+              {
+                key: 'reducedMotion',
+                title: 'Reduced Motion',
+                desc: 'Disables pulsing and sliding transitions across the app',
+                value: displaySettings.reducedMotion,
+              },
+              {
+                key: 'dangerZoneAlerts',
+                title: 'Crime Hotspot & Danger-Zone Warnings',
+                desc: 'Warn when approaching or entering a high-risk crime precinct or active hazard area',
+                value: displaySettings.dangerZoneAlerts,
+              },
+              {
+                key: 'hotspotAlertSound',
+                title: 'Hotspot Entry Alert Chime',
+                desc: 'Play a brief caution chime once when entering a high-risk crime hotspot',
+                value: displaySettings.hotspotAlertSound !== false,
+              },
+            ] as const).map((item) => (
+              <div key={item.key} className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">{item.title}</div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">{item.desc}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDisplaySettings({ [item.key]: !item.value } as any)}
+                  className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border shrink-0 transition-colors ${
+                    item.value
+                      ? 'bg-emerald-600 border-emerald-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {item.value ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            ))}
+
+            {displaySettings.dangerZoneAlerts && (
+              <div className="flex items-center justify-between gap-3 pt-1">
+                <span className="text-xs font-medium text-slate-700 dark:text-slate-300">Alert Perimeter Radius</span>
+                <div className="flex items-center gap-1">
+                  {[1, 3, 5, 10].map((km) => (
+                    <button
+                      key={km}
+                      type="button"
+                      onClick={() => setDisplaySettings({ dangerZoneRadiusKm: km })}
+                      className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border tabular-nums ${
+                        displaySettings.dangerZoneRadiusKm === km
+                          ? 'bg-amber-600 border-amber-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {km} km
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
+      )}
+
+      {/* Post-Trigger AI Welfare Check-In Timer Configuration */}
+      {showBlock('DISPATCH', 'post trigger ai welfare check-in timer kleva lizzy delay minutes speak listen') && (
+      <div className="rounded-2xl border border-emerald-500/30 bg-white dark:bg-[#0d1b34] overflow-hidden shadow-sm mt-4">
+        <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+              Post-Trigger AI Welfare Check-In Timer
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              Automatically pop up Kleva AI after an emergency trigger, speak &ldquo;Are you okay?&rdquo;, listen for Yes/No, capture a situational update, or restart the alert.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              setDispatchSettings({
+                aiCheckInEnabled: dispatchSettings.aiCheckInEnabled === false ? true : false,
+              })
+            }
+            className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border shrink-0 transition-colors ${
+              dispatchSettings.aiCheckInEnabled !== false
+                ? 'bg-emerald-600 border-emerald-600 text-white'
+                : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {dispatchSettings.aiCheckInEnabled !== false ? 'ON' : 'OFF'}
+          </button>
+        </div>
+
+        <div className="p-4 space-y-4">
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                Pop-Up Delay After Trigger
+              </span>
+              <span className="text-xs font-mono font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                {dispatchSettings.aiCheckInDelayMinutes ?? 5} min
+              </span>
+            </div>
+
+            <div className="grid grid-cols-5 gap-1.5">
+              {[1, 2, 5, 10, 15].map((mins) => {
+                const active = (dispatchSettings.aiCheckInDelayMinutes ?? 5) === mins;
+                return (
+                  <button
+                    key={mins}
+                    type="button"
+                    onClick={() => setDispatchSettings({ aiCheckInDelayMinutes: mins })}
+                    className={`py-2 text-xs font-bold rounded-lg border tabular-nums transition-colors ${
+                      active
+                        ? 'bg-emerald-600 border-emerald-600 text-white shadow-sm'
+                        : 'bg-slate-100 dark:bg-slate-900 border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-500/60'
+                    }`}
+                  >
+                    {mins} min
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-between gap-3 pt-1">
+              <label
+                htmlFor="sl-ai-checkin-custom-mins"
+                className="text-[11px] text-slate-600 dark:text-slate-400"
+              >
+                Custom delay (1 – 60 minutes):
+              </label>
+              <input
+                id="sl-ai-checkin-custom-mins"
+                type="number"
+                min={1}
+                max={60}
+                value={dispatchSettings.aiCheckInDelayMinutes ?? 5}
+                onChange={(e) => {
+                  const val = Math.max(1, Math.min(60, Number(e.target.value) || 5));
+                  setDispatchSettings({ aiCheckInDelayMinutes: val });
+                }}
+                className="w-20 px-2.5 py-1.5 text-xs font-mono font-bold text-center rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#071124] text-slate-900 dark:text-white"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Auto-Speak &amp; Listen for Yes / No
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Kleva speaks &ldquo;Are you okay?&rdquo; aloud and waits for your spoken or tapped response.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                setDispatchSettings({
+                  aiCheckInAutoSpeak: dispatchSettings.aiCheckInAutoSpeak === false ? true : false,
+                })
+              }
+              className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border shrink-0 transition-colors ${
+                dispatchSettings.aiCheckInAutoSpeak !== false
+                  ? 'bg-emerald-600 border-emerald-600 text-white'
+                  : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              {dispatchSettings.aiCheckInAutoSpeak !== false ? 'ON' : 'OFF'}
+            </button>
+          </div>
+
+          <div className="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="sl-ai-safety-word"
+                className="text-xs font-semibold text-slate-900 dark:text-slate-100"
+              >
+                Spoken Safety Word
+              </label>
+              <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 uppercase">
+                Voice Verification
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              If Lizzy cannot confirm &ldquo;Yes&rdquo;, she will ask you to say this safety word to verify you are safe.
+            </p>
+            <input
+              id="sl-ai-safety-word"
+              type="text"
+              value={dispatchSettings.aiSafetyWord ?? 'all clear'}
+              onChange={(e) => setDispatchSettings({ aiSafetyWord: e.target.value })}
+              placeholder="e.g. all clear, sunshine, green light"
+              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#071124] text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Preview the talking &amp; listening welfare check-in right now:
+            </span>
+            <button
+              type="button"
+              onClick={() => useAppStore.getState().setShowLizzyPopup(true)}
+              className="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold transition-colors whitespace-nowrap"
+            >
+              Test AI Check-In Now
+            </button>
+          </div>
+        </div>
+      </div>
+      )}
 
       {/* Diagnostics Quick Panel */}
+      {showBlock('ADVANCED', 'diagnostics quick panel self-test gatt gps cache purge audit logs') && (
       <div className="space-y-3 text-left mt-4 relative z-10 font-mono">
         <h4 className="text-[9px] font-bold text-slate-500 uppercase tracking-widest font-display">
           {t('settings.diagnostics_title')}
@@ -251,20 +875,17 @@ export const Settings: React.FC = () => {
           </button>
         </div>
       </div>
-      </>
       )}
 
-
       {/* Alert & Countdown Settings */}
-      {(activeSection === 'ALL' || activeSection === 'DISPATCH') && (
-      <>
+      {showBlock('DISPATCH', 'emergency dispatch order countdown timer floating sos bubble chat heads preset map tile provider native sms call') && (
       <div className="space-y-3 text-left border-t border-slate-900 pt-4 mt-4 relative z-10 font-mono">
         <h4 className="text-[9px] font-bold text-slate-500 uppercase tracking-widest font-display">
           🚨 EMERGENCY &amp; DISPATCH ORDER
         </h4>
         <div className="bg-emerald-950/20 border border-emerald-500/20 rounded-xl p-3 text-[8px] font-mono text-emerald-300 space-y-1">
-          <div className="font-bold uppercase tracking-wider text-emerald-400">Canonical Dispatch Sequence</div>
-          <div>1. Server API → 2. Native SMS → 3. Direct Call → 4. Optional USSD → 5. WhatsApp (only contacts with WhatsApp)</div>
+          <div className="font-bold uppercase tracking-wider text-emerald-400">Canonical Dispatch Sequence (Native SMS &amp; Call Mandatory)</div>
+          <div>1. Server API / Cloud FCM (when reachable) → 2. Mandatory Native SMS → 3. Zero-Airtime USSD Relay (FCM + SMS, before call if enabled) → 4. Mandatory Native Call (stays on screen) → 5. WhatsApp</div>
         </div>
         <div className="bg-slate-950/40 border border-slate-900 rounded-2xl p-4 space-y-4">
           {/* Floating SOS Overlay Settings (User Golden Spec) */}
@@ -317,6 +938,37 @@ export const Settings: React.FC = () => {
             )}
           </div>
 
+          {/* Kleva AI Floating Icon Toggle (Removable on APK & Web) */}
+          <div className="border-t border-slate-800/50 pt-3">
+            <div className="flex justify-between items-center">
+              <div>
+                <h5 className="text-[9px] font-bold text-slate-300 uppercase flex items-center gap-1.5">
+                  <span>✨</span> Kleva AI Floating Icon
+                </h5>
+                <p className="text-[8px] text-slate-500 mt-0.5">
+                  Show or hide the compact floating Kleva AI shortcut button on screen (removable on APK).
+                </p>
+              </div>
+              <label className="flex items-center space-x-2 cursor-pointer">
+                <span className={`text-[8px] font-bold ${showKlevaFloatingIcon ? "text-emerald-400" : "text-slate-600"}`}>
+                  {showKlevaFloatingIcon ? "VISIBLE" : "HIDDEN"}
+                </span>
+                <input
+                  type="checkbox"
+                  checked={showKlevaFloatingIcon}
+                  onChange={e => {
+                    setShowKlevaFloatingIcon(e.target.checked);
+                    useAppStore.getState().addToast(
+                      e.target.checked ? 'Kleva AI floating icon shown.' : 'Kleva AI floating icon hidden.',
+                      'info'
+                    );
+                  }}
+                  className="accent-emerald-500 w-4 h-4 cursor-pointer"
+                />
+              </label>
+            </div>
+          </div>
+
           {/* Configurable Dispatch Logic (User Golden Spec) */}
           <div className="border-t border-slate-800/50 pt-3 space-y-3">
             <h5 className="text-[9px] font-bold text-slate-300 uppercase flex items-center gap-1.5">
@@ -354,6 +1006,62 @@ export const Settings: React.FC = () => {
               />
             </div>
 
+            {/* Adjustable SOS Countdown Timer (synced to both React UI and native PanicService) */}
+            <div className="bg-slate-950 border border-slate-900 rounded-xl p-3 space-y-2.5" data-testid="sos-countdown-timer-setting">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-[8.5px] font-bold text-slate-200 uppercase block">⏱️ Adjustable SOS Countdown Timer</span>
+                  <span className="text-[7.5px] text-slate-500 font-sans">
+                    Grace window to cancel accidental triggers before SMS, USSD, and Call fire. Set to 0s for instant dispatch.
+                  </span>
+                </div>
+                <span className="px-2 py-0.5 rounded bg-red-950/70 border border-red-500/40 text-[9px] font-black text-red-300 shrink-0">
+                  {sosCountdownDuration === 0 ? '0s INSTANT' : `${sosCountdownDuration}s`}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-6 gap-1.5">
+                {[0, 3, 5, 10, 15, 30].map(sec => {
+                  const active = sosCountdownDuration === sec;
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => {
+                        setSosCountdownDuration(sec);
+                        useAppStore.getState().addToast(
+                          sec === 0 ? 'SOS Countdown set to Instant (0s)' : `SOS Countdown timer set to ${sec} seconds`,
+                          'info'
+                        );
+                      }}
+                      className={`py-1.5 rounded-lg text-[8.5px] font-bold border transition-all ${
+                        active
+                          ? 'bg-red-600/25 border-red-500 text-red-200 shadow-sm'
+                          : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700'
+                      }`}
+                    >
+                      {sec === 0 ? '0s' : `${sec}s`}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-3">
+                <span className="text-[7.5px] text-slate-500">0s</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={30}
+                  step={1}
+                  value={sosCountdownDuration}
+                  onChange={e => setSosCountdownDuration(Number(e.target.value))}
+                  aria-label="SOS Countdown Duration Seconds"
+                  className="flex-1 accent-red-500 cursor-pointer"
+                />
+                <span className="text-[7.5px] text-slate-500">30s</span>
+              </div>
+            </div>
+
             <div className="space-y-1 pt-1">
               <label className="text-[8px] font-bold text-slate-500 uppercase block">Situational Map Engine</label>
               <select
@@ -361,21 +1069,32 @@ export const Settings: React.FC = () => {
                 onChange={e => {
                   const val = e.target.value as any;
                   setDispatchSettings({ mapProvider: val });
-                  useAppStore.getState().addToast(`Map provider updated to ${val.replace('_', ' ')}`, 'info');
+                  useAppStore.getState().addToast(`Map provider updated to ${val.replace(/_/g, ' ')}`, 'info');
                 }}
                 className="w-full bg-slate-950 border border-slate-900 rounded-xl px-3 py-2 text-[10px] text-slate-200 focus:outline-none focus:border-red-500/50 font-mono"
               >
-                <option value="GOOGLE_MAPS">Google Maps (Hybrid & Live Traffic)</option>
-                <option value="OPENSTREETMAP">OpenStreetMap (Offline GIS Vector Tiles)</option>
-                <option value="MAPBOX">Mapbox Tactical Dark Mode</option>
+                <option value="OPENSTREETMAP">Open Live Map (OpenStreetMap Free Interactive)</option>
+                <option value="GOOGLE_MAPS">Google Maps (Roadmap, Hybrid &amp; Satellite)</option>
                 <option value="HYBRID_SATELLITE">High-Resolution Satellite Imagery</option>
+                <option value="THREE_3D">3D Tactical Map (Three.js Interactive Twin)</option>
+                <option value="MAPBOX">Mapbox Tactical Dark Mode</option>
               </select>
             </div>
           </div>
         </div>
+      </div>
+      )}
 
-        {/* Carrier USSD & Zero-Data Please-Call-Me (PCM) Emergency Settings */}
-        <div className="bg-slate-950/40 border border-slate-900 rounded-2xl p-4 space-y-3 font-mono">
+      {/* QR Code Instant Contact & FCM Linker (Generate & Scan with 2-Way / 1-Way Selection) */}
+      {showBlock('CONTACTS', 'qr code instant contact linker generate scan two-way one-way fcm') && (
+        <div className="mt-4 relative z-10">
+          <QrContactLinker />
+        </div>
+      )}
+
+      {/* Carrier USSD & Zero-Data Please-Call-Me (PCM) Emergency Settings */}
+      {showBlock('DISPATCH', 'ussd zero airtime zero data please call me pcm rain sim gateway carrier mtn vodacom cell c telkom') && (
+        <div className="bg-slate-950/40 border border-slate-900 rounded-2xl p-4 space-y-3 font-mono text-left mt-4 relative z-10">
           <div className="flex justify-between items-center">
             <h5 className="text-[9px] font-bold text-slate-300 uppercase flex items-center gap-1.5">
               <span>📶</span> Zero-Data USSD "Please Call Me" System
@@ -383,19 +1102,19 @@ export const Settings: React.FC = () => {
             <span className={`px-2 py-0.5 rounded text-[8px] font-bold ${
               Boolean(dispatchSettings.ussdEnabled) ? 'bg-emerald-950 text-emerald-400 border border-emerald-500/30' : 'bg-slate-900 text-slate-500'
             }`}>
-              {Boolean(dispatchSettings.ussdEnabled) ? 'ACTIVE ON PANIC' : 'DISABLED (DEFAULT)'}
+              {Boolean(dispatchSettings.ussdEnabled) ? 'ACTIVE ON OFFLINE PANIC' : 'DISABLED'}
             </span>
           </div>
 
           <p className="text-[7.5px] text-slate-400 leading-relaxed font-sans">
-            Optional carrier USSD fallback dialer. Disabled by default so panic dispatches follow Server → SMS → Call first; enable to dial your carrier USSD code over cell towers with <strong className="text-emerald-400">R0.00 airtime and 0MB data</strong>.
+            Zero-airtime carrier USSD fallback to your Rain SIM gateway. Automatically fires when you have <strong className="text-emerald-400">R0.00 airtime and 0MB data</strong> so the Rain SIM forwards your Please Call Me to the server and rings all emergency contacts with the SafetyLink app via FCM.
           </p>
 
           <div className="space-y-3 pt-1">
             <div className="flex justify-between items-center bg-slate-950 p-2.5 rounded-xl border border-slate-900">
               <div>
-                <span className="text-[8.5px] font-bold text-slate-300 uppercase block">Auto-Dial USSD in Panic Chain (Optional)</span>
-                <span className="text-[7.5px] text-slate-500">Executes carrier USSD dialer after Call step when enabled.</span>
+                <span className="text-[8.5px] font-bold text-slate-300 uppercase block">Auto-Dial Rain Please Call Me When Offline</span>
+                <span className="text-[7.5px] text-slate-500">Sends carrier USSD Please Call Me to the Rain SIM whenever internet dispatch cannot reach the server.</span>
               </div>
               <input
                 type="checkbox"
@@ -519,9 +1238,352 @@ export const Settings: React.FC = () => {
             })()}
           </div>
         </div>
+      )}
 
-        {/* Dispatch & Mini-App Logs Terminal (User Golden Spec) */}
-        <div className="bg-slate-950/40 border border-slate-900 rounded-2xl p-4 space-y-3 font-mono">
+      {/* Live SMS / USSD / FCM Gateway Diagnostics & Trigger Test Console */}
+      {showBlock('ADVANCED', 'live sms ussd fcm gateway diagnostics trigger test console provider health') && (
+        <div className="bg-slate-950/40 border border-slate-900 rounded-2xl p-4 space-y-3 font-mono text-left mt-4 relative z-10" data-testid="live-trigger-test-console">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h5 className="text-[9.5px] font-bold text-emerald-400 uppercase flex items-center gap-1.5">
+                  <span>🧪</span> Live SMS, USSD &amp; FCM Trigger Test Console
+                </h5>
+                <p className="text-[8px] text-slate-500 mt-0.5">
+                  Verify real-world SMS, Voice, USSD, and FCM loud alarm delivery directly to any test number (no profile required).
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={isSyncingFcm}
+                  onClick={handleSyncProfileAndFcm}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-950/70 hover:bg-emerald-900/70 border border-emerald-500/40 text-[8.5px] font-bold text-emerald-300 uppercase tracking-wider"
+                >
+                  {isSyncingFcm ? 'Syncing...' : '🔄 Sync Profile & FCM'}
+                </button>
+                <button
+                  type="button"
+                  disabled={isCheckingHealth}
+                  onClick={handleCheckGatewayHealth}
+                  className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[8.5px] font-bold text-cyan-300 uppercase tracking-wider"
+                >
+                  {isCheckingHealth ? 'Checking...' : '↻ Check Gateways'}
+                </button>
+              </div>
+            </div>
+
+            {providerHealth && (
+              <div className="p-2.5 bg-slate-950 border border-slate-800 rounded-xl grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[8px]">
+                <div className="flex items-center justify-between px-2 py-1 rounded bg-slate-900/70">
+                  <span className="text-slate-400">SMSGate (Rain)</span>
+                  <span className={providerHealth.providers?.smsgate ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
+                    {providerHealth.providers?.smsgate ? 'ONLINE' : 'CHECK'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between px-2 py-1 rounded bg-slate-900/70">
+                  <span className="text-slate-400">Twilio SMS</span>
+                  <span className={providerHealth.providers?.twilio ? 'text-emerald-400 font-bold' : 'text-slate-500 font-bold'}>
+                    {providerHealth.providers?.twilio ? 'ONLINE' : 'OFF'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between px-2 py-1 rounded bg-slate-900/70">
+                  <span className="text-slate-400">VAPI Voice</span>
+                  <span className={providerHealth.providers?.vapi ? 'text-emerald-400 font-bold' : 'text-slate-500 font-bold'}>
+                    {providerHealth.providers?.vapi ? 'ONLINE' : 'OFF'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between px-2 py-1 rounded bg-slate-900/70">
+                  <span className="text-slate-400">FCM Server</span>
+                  <span className={providerHealth.providers?.fcm ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
+                    {providerHealth.providers?.fcm ? 'READY' : 'UNSET'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between px-2 py-1 rounded bg-slate-900/70">
+                  <span className="text-slate-400">Target FCM App</span>
+                  <span className={providerHealth.tokenStatus?.registered ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
+                    {providerHealth.tokenStatus?.registered
+                      ? `${providerHealth.tokenStatus.deviceCount} DEVICE(S)`
+                      : 'NOT REGISTERED'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between px-2 py-1 rounded bg-slate-900/70">
+                  <span className="text-slate-400">Rain PCM SIM</span>
+                  <span className="text-cyan-300 font-bold">{providerHealth.pcmGateway || '0816738186'}</span>
+                </div>
+                {providerHealth.nativeFcm && (
+                  <div className="flex items-center justify-between px-2 py-1 rounded bg-slate-900/70 col-span-2 sm:col-span-3">
+                    <span className="text-slate-400">This Android Device FCM</span>
+                    <span className={providerHealth.nativeFcm.hasToken && providerHealth.nativeFcm.lastHttp === 200 ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
+                      {providerHealth.nativeFcm.hasToken
+                        ? `TOKEN READY • SYNC HTTP ${providerHealth.nativeFcm.lastHttp || 'PENDING'} (${providerHealth.nativeFcm.registeredPhone || providerHealth.nativeFcm.savedPhone || 'NO PHONE'})`
+                        : 'NO FCM TOKEN YET — TAP SYNC'}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <input
+                  type="tel"
+                  value={liveTestPhone}
+                  onChange={e => setLiveTestPhone(e.target.value)}
+                  placeholder="e.g. 065 830 7216 or +27658307216"
+                  className="flex-1 bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-[10px] text-slate-100 focus:outline-none focus:border-emerald-500/50 font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={() => setLiveTestPhone('065 830 7216')}
+                  className="px-2.5 py-2 bg-slate-900 hover:bg-slate-800 border border-slate-800 text-amber-300 rounded-xl text-[8px] font-bold uppercase whitespace-nowrap"
+                >
+                  065 830 7216
+                </button>
+              </div>
+
+              <label className="flex items-center gap-2 text-[8.5px] text-slate-400 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={liveTestSmsOnly}
+                  onChange={e => setLiveTestSmsOnly(e.target.checked)}
+                  className="accent-emerald-500"
+                />
+                <span>SMS + FCM Alarm Ring only (skip automated AI voice call during test)</span>
+              </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  disabled={isSendingLiveTest}
+                  onClick={handleSendLiveTestTrigger}
+                  className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold text-[9px] uppercase tracking-wider transition-all shadow-md"
+                >
+                  {isSendingLiveTest ? 'Transmitting...' : '🚀 Send SMS + FCM Test'}
+                </button>
+                <button
+                  type="button"
+                  disabled={isSendingFcmTest}
+                  onClick={handleSendRealFcmRingTest}
+                  className="py-2.5 px-3 rounded-xl bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-bold text-[9px] uppercase tracking-wider transition-all shadow-md"
+                >
+                  {isSendingFcmTest ? 'Pushing FCM...' : '📲 Send Real FCM Ring'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    useAppStore.getState().triggerIncomingEmergencyRing({
+                      callerName: currentUser?.fullName || 'Emergency Contact Test',
+                      callerNumber: liveTestPhone || '065 830 7216',
+                      location: 'Diagnostic Ring Verification (Loud Alarm Test)',
+                      lat: useAppStore.getState().userLocation?.lat,
+                      lng: useAppStore.getState().userLocation?.lng,
+                      source: 'FCM_LOCAL_TEST',
+                    });
+                  }}
+                  className="py-2.5 px-3 rounded-xl bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-red-300 font-bold text-[9px] uppercase tracking-wider transition-all"
+                >
+                  🔔 Local Siren Test
+                </button>
+              </div>
+            </div>
+
+            {liveTestResult && (
+              <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-1.5 text-[8.5px] font-mono">
+                <div className="flex items-center justify-between">
+                  <span className={`font-black uppercase ${liveTestResult.ok ? 'text-emerald-400' : 'text-amber-400'}`}>
+                    {liveTestResult.ok ? '✓ GATEWAY ACCEPTED DISPATCH' : '⚠️ DISPATCH RESPONSE'}
+                  </span>
+                  <span className="text-slate-500">HTTP {liveTestResult.httpStatus || 'ERR'}</span>
+                </div>
+                {liveTestResult.message && (
+                  <p className="text-amber-300">{liveTestResult.message}</p>
+                )}
+                {liveTestResult.error && (
+                  <p className="text-red-400">{liveTestResult.error}</p>
+                )}
+                {Array.isArray(liveTestResult.results) && liveTestResult.results.length > 0 && (
+                  <div className="space-y-1 pt-1 border-t border-slate-900">
+                    {liveTestResult.results.map((r: any, idx: number) => (
+                      <div key={idx} className="flex items-center justify-between gap-2 text-[8px]">
+                        <span className="text-slate-300 truncate">
+                          [{r.channel}] {r.provider} → {r.to}
+                        </span>
+                        <span className={r.ok ? 'text-emerald-400 font-bold shrink-0' : 'text-red-400 font-bold shrink-0'}>
+                          {r.ok ? 'OK' : `FAIL ${r.status || ''}`}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+      )}
+
+      {/* Configurable Smart Routing, 5-Minute PCM Dedupe & Reverse-Charge USSD */}
+      {showBlock('DISPATCH', 'smart emergency routing dedupe reverse charge ussd data first online fcm rain sms') && (
+        <div className="bg-slate-950/60 border border-cyan-500/30 rounded-2xl p-4 space-y-3.5 font-mono text-left mt-4 relative z-10">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h5 className="text-[10px] font-black text-cyan-300 uppercase tracking-wider flex items-center gap-1.5">
+                <span>🛡️</span> Smart Emergency Routing, 5-Min Dedupe & Reverse-Charge USSD
+              </h5>
+              <p className="text-[8.5px] text-slate-400 mt-0.5 font-sans">
+                FCM Loud Alarm ringing is <strong className="text-emerald-400">always active</strong> on every emergency alert. Configure how SMS and offline zero-airtime USSD behave to prevent accidental SMS drain.
+              </p>
+            </div>
+          </div>
+
+          {/* Toggle 1: Online Data-First Mode (FCM Loud Ring primary, save Rain SMS) */}
+          <label className="flex items-start justify-between gap-3 p-3 rounded-xl bg-slate-900/70 border border-slate-800 cursor-pointer">
+            <div className="space-y-0.5">
+              <span className="text-[9.5px] font-bold text-slate-100 block">Online Data-First Mode (Save Rain SIM SMSs)</span>
+              <span className="text-[8.5px] text-slate-400 font-sans block">
+                When you have Wi-Fi or mobile data, ring contacts loudly via free FCM first and skip Rain SMS if FCM reaches their phone. Contacts without the app still receive SMS automatically.
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={dispatchSettings.preferFcmOnline !== false}
+              onChange={(e) => {
+                setDispatchSettings({ preferFcmOnline: e.target.checked });
+                useAppStore.getState().addToast(
+                  e.target.checked ? 'Online Data-First Mode enabled (FCM primary, Rain SMS conserved)' : 'Always-Include SMS enabled alongside FCM',
+                  'success'
+                );
+              }}
+              className="mt-1 accent-cyan-500 w-4 h-4 shrink-0"
+            />
+          </label>
+
+          {/* Control 2: Configurable Please Call Me / SMS Dedupe Cooldown */}
+          <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <span className="text-[9.5px] font-bold text-slate-100 block">Please Call Me & SMS Repeat Cooldown</span>
+                <span className="text-[8.5px] text-slate-400 font-sans block">
+                  Prevents sending duplicate Please Call Me / SMS alerts if pressed again within this window (recommended: 5 minutes).
+                </span>
+              </div>
+              <span className="text-[10px] font-black text-emerald-400 shrink-0">
+                {(dispatchSettings.pcmCooldownMinutes ?? 5) === 0 ? 'OFF' : `${dispatchSettings.pcmCooldownMinutes ?? 5} MIN`}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {[0, 2, 5, 10, 15].map((mins) => {
+                const active = (dispatchSettings.pcmCooldownMinutes ?? 5) === mins;
+                return (
+                  <button
+                    key={mins}
+                    type="button"
+                    onClick={() => {
+                      setDispatchSettings({ pcmCooldownMinutes: mins });
+                      useAppStore.getState().addToast(
+                        mins === 0 ? 'PCM cooldown disabled' : `Please Call Me & SMS dedupe set to ${mins} minutes`,
+                        'success'
+                      );
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[8.5px] font-bold uppercase border transition-all ${
+                      active
+                        ? 'bg-emerald-600/30 border-emerald-400 text-emerald-200'
+                        : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {mins === 0 ? 'Off' : mins === 5 ? '5 min (Recommended)' : `${mins} min`}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Control 3: Offline Zero-Airtime USSD / Reverse-Charge Call Mode */}
+          <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2.5">
+            <div>
+              <span className="text-[9.5px] font-bold text-slate-100 block">Zero-Airtime Offline USSD / Reverse-Charge Strategy</span>
+              <span className="text-[8.5px] text-slate-400 font-sans block">
+                Choose what SafetyLink dials when you have R0 airtime and R0 data.
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-1.5">
+              {[
+                {
+                  id: 'RAIN_PCM',
+                  title: 'Rain Gateway Please Call Me (Cloud Relay)',
+                  desc: 'Sends free Please Call Me to Rain gateway → server rings all contacts via FCM + sends GPS SMS.',
+                },
+                {
+                  id: 'DIRECT_CONTACT_PCM',
+                  title: 'Direct Please Call Me to #1 Emergency Contact',
+                  desc: 'Dials carrier-matched *121* / *140* / *111* straight to your primary emergency contact (R0 cost).',
+                },
+                {
+                  id: 'REVERSE_CHARGE_CALL',
+                  title: 'Reverse-Charge Call (Emergency Contact Pays — MTN 127 / Vodacom)',
+                  desc: 'Dials reverse-charge prefix + your #1 Emergency Contact so their phone rings and they accept call charges on their balance.',
+                },
+              ].map((opt) => {
+                const selected = (dispatchSettings.offlineUssdMode || 'RAIN_PCM') === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setDispatchSettings({ offlineUssdMode: opt.id as any, ussdEnabled: true });
+                      useAppStore.getState().addToast(`Offline USSD mode set to ${opt.title}`, 'success');
+                    }}
+                    className={`p-2.5 rounded-xl border text-left transition-all ${
+                      selected
+                        ? 'bg-cyan-950/40 border-cyan-400/60 text-cyan-100'
+                        : 'bg-slate-950/70 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[9px] font-black">{opt.title}</span>
+                      {selected && <span className="text-[8px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300 font-bold">ACTIVE</span>}
+                    </div>
+                    <p className="text-[8px] text-slate-400 font-sans mt-0.5">{opt.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+
+            {(dispatchSettings.offlineUssdMode || 'RAIN_PCM') === 'REVERSE_CHARGE_CALL' && (
+              <div className="pt-2 border-t border-slate-800 space-y-1.5">
+                <label className="text-[8.5px] font-bold text-amber-300 uppercase block">
+                  Reverse-Charge Network Prefix (MTN Pay4Me: 127 · Vodacom: 082180)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={dispatchSettings.reverseChargePrefix ?? '127'}
+                    onChange={(e) => setDispatchSettings({ reverseChargePrefix: e.target.value })}
+                    placeholder="e.g. 127 or *127*{NUMBER}#"
+                    className="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-[10px] text-slate-100 font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setDispatchSettings({ reverseChargePrefix: '127' })}
+                    className="px-2 py-1 bg-slate-900 border border-slate-700 rounded-lg text-[8px] text-amber-300 font-bold"
+                  >
+                    MTN 127
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDispatchSettings({ reverseChargePrefix: '082180' })}
+                    className="px-2 py-1 bg-slate-900 border border-slate-700 rounded-lg text-[8px] text-red-300 font-bold"
+                  >
+                    Vodacom
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Dispatch & Mini-App Logs Terminal (User Golden Spec) */}
+      {showBlock('ADVANCED', 'native dispatch notification mini-app logs history') && (
+        <div className="bg-slate-950/40 border border-slate-900 rounded-2xl p-4 space-y-3 font-mono text-left mt-4 relative z-10">
           <div className="flex justify-between items-center">
             <h5 className="text-[9px] font-bold text-slate-300 uppercase flex items-center gap-1.5">
               <span>📜</span> Native Dispatch & Notification Logs
@@ -571,8 +1633,13 @@ export const Settings: React.FC = () => {
               </>
             )}
           </div>
-          
-          <div className="flex justify-between items-center border-t border-slate-800/50 pt-3">
+        </div>
+      )}
+
+      {/* Silent Mode & Decoy Calculator Disguise */}
+      {showBlock('SECURITY', 'silent mode mute sirens decoy calculator disguise duress passcode') && (
+        <div className="bg-slate-950/40 border border-slate-900 rounded-2xl p-4 space-y-3 font-mono text-left mt-4 relative z-10">
+          <div className="flex justify-between items-center">
             <h5 className="text-[9px] font-bold text-slate-500 uppercase">Silent Mode</h5>
             <label className="flex items-center space-x-2 cursor-pointer">
               <span className="text-[8px] text-slate-600">Enabled</span>
@@ -627,10 +1694,11 @@ export const Settings: React.FC = () => {
             </div>
           )}
         </div>
-      </div>
+      )}
 
-        {/* Primary Cellular SIM Card Selection & Sequential Pipeline Card */}
-        <div className="bg-slate-950/60 border border-slate-900 rounded-2xl p-4 sm:p-5 space-y-4 font-mono shadow-xl relative overflow-hidden">
+      {/* Primary Cellular SIM Card Selection & Sequential Pipeline Card */}
+      {showBlock('DISPATCH', 'primary cellular sim card selection dual sim auto lock radio modem sequential dispatch pipeline') && (
+        <div className="bg-slate-950/60 border border-slate-900 rounded-2xl p-4 sm:p-5 space-y-4 font-mono shadow-xl relative overflow-hidden mt-4 text-left z-10">
           <div className="absolute top-0 right-0 w-48 h-48 bg-emerald-500/5 rounded-full blur-3xl pointer-events-none" />
           
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-900/80 pb-3">
@@ -772,24 +1840,24 @@ export const Settings: React.FC = () => {
               </div>
 
               <div className="p-2 bg-slate-950 border border-slate-800 rounded-lg text-[7.5px] space-y-1">
-                <div className="flex items-center justify-between text-emerald-400 font-bold">
+                <div className="flex items-center justify-between text-amber-400 font-bold">
                   <span>STAGE 3</span>
-                  <span>T+4.5s</span>
+                  <span>BEFORE CALL</span>
                 </div>
-                <div className="text-slate-300 font-bold">Direct Voice Call</div>
+                <div className="text-slate-300 font-bold">Zero-Airtime USSD Relay</div>
                 <p className="text-slate-500 text-[7px]">
-                  Binds phone circuit via CALL_PHONE using locked PhoneAccountHandle.
+                  When enabled &amp; offline, fires Please Call Me to gateway for FCM + SMS before voice locks the line.
                 </p>
               </div>
 
               <div className="p-2 bg-slate-950 border border-slate-800 rounded-lg text-[7.5px] space-y-1">
-                <div className="flex items-center justify-between text-amber-400 font-bold">
-                  <span>STAGE 4 (LAST)</span>
-                  <span>T+9.5s</span>
+                <div className="flex items-center justify-between text-emerald-400 font-bold">
+                  <span>STAGE 4</span>
+                  <span>MANDATORY</span>
                 </div>
-                <div className="text-slate-300 font-bold">Free USSD PCM</div>
+                <div className="text-slate-300 font-bold">Direct Voice Call</div>
                 <p className="text-slate-500 text-[7px]">
-                  Zero-airtime carrier Please-Call-Me code dials last without intercepting voice.
+                  Binds phone circuit via CALL_PHONE and returns SafetyLink to foreground (call stays in notification bar).
                 </p>
               </div>
             </div>
@@ -802,12 +1870,11 @@ export const Settings: React.FC = () => {
             </div>
           </div>
         </div>
-      </>
       )}
 
-        {/* BLE & iTAG Hardware Button Configuration Card */}
-        {(activeSection === 'ALL' || activeSection === 'HARDWARE') && (
-        <div className="bg-slate-950/60 border border-slate-900 rounded-2xl p-4 sm:p-5 space-y-4 font-mono shadow-xl relative overflow-hidden mt-4">
+      {/* BLE & iTAG Hardware Button Configuration Card */}
+      {showBlock('HARDWARE', 'ble itag bluetooth hardware button keyfob trigger single double triple long press') && (
+        <div className="bg-slate-950/60 border border-slate-900 rounded-2xl p-4 sm:p-5 space-y-4 font-mono shadow-xl relative overflow-hidden mt-4 text-left z-10" data-testid="itag-flexible-config">
           <div className="absolute top-0 right-0 w-48 h-48 bg-cyan-500/5 rounded-full blur-3xl pointer-events-none" />
           
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-900/80 pb-3">
@@ -815,11 +1882,11 @@ export const Settings: React.FC = () => {
               <div className="flex items-center gap-2">
                 <span className="text-base">🔘</span>
                 <h4 className="text-[10px] font-bold text-slate-200 uppercase tracking-wider">
-                  BLE / iTAG Hardware Button Triggers
+                  Flexible BLE / iTAG Hardware Button Triggers
                 </h4>
               </div>
               <p className="text-[8px] text-slate-500 mt-0.5">
-                Configure customized click sequences and pocket disarm actions for physical Bluetooth buttons.
+                Assign any emergency, check-in, GPS, AI voice, or stealth action to 1x, 2x, 3x, 4x clicks and Long Hold.
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -833,33 +1900,195 @@ export const Settings: React.FC = () => {
             </div>
           </div>
 
-          {/* Configuration Form Controls */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          {/* 1-Tap Role Presets */}
+          <div className="space-y-1.5">
+            <span className="text-[8px] font-bold text-slate-400 uppercase tracking-wider block">
+              Quick Behavior Presets:
+            </span>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {[
+                {
+                  name: 'Everyday Safety',
+                  desc: '1x SOS · 2x Ring · 3x Walk · Hold Stealth',
+                  cfg: { singlePressAction: 'PANIC' as BleButtonAction, doublePressAction: 'FIND_PHONE' as BleButtonAction, triplePressAction: 'SAFETY_TIMEOUT' as BleButtonAction, quadPressAction: 'VOICE_LIZZY' as BleButtonAction, longPressAction: 'SILENT_PANIC' as BleButtonAction, cancelDuringCountdown: true, countdownOverrideSec: 10, multiPressWindowMs: 550 }
+                },
+                {
+                  name: 'Pocket-Safe 2x',
+                  desc: '1x Off · 2x SOS · 3x Safe · Hold Instant',
+                  cfg: { singlePressAction: 'DISABLED' as BleButtonAction, doublePressAction: 'PANIC' as BleButtonAction, triplePressAction: 'CHECK_IN_SAFE' as BleButtonAction, quadPressAction: 'SHARE_GPS_PING' as BleButtonAction, longPressAction: 'INSTANT_PANIC' as BleButtonAction, cancelDuringCountdown: true, countdownOverrideSec: 10, multiPressWindowMs: 650 }
+                },
+                {
+                  name: 'Lone Worker',
+                  desc: '1x Safe · 2x GPS · 3x Walk · Hold Instant',
+                  cfg: { singlePressAction: 'CHECK_IN_SAFE' as BleButtonAction, doublePressAction: 'SHARE_GPS_PING' as BleButtonAction, triplePressAction: 'SAFETY_TIMEOUT' as BleButtonAction, quadPressAction: 'VOICE_LIZZY' as BleButtonAction, longPressAction: 'INSTANT_PANIC' as BleButtonAction, cancelDuringCountdown: true, countdownOverrideSec: 5, multiPressWindowMs: 600 }
+                },
+                {
+                  name: 'Covert Stealth',
+                  desc: '1x Silent · 2x GPS · 3x Cancel · Hold Silent',
+                  cfg: { singlePressAction: 'SILENT_PANIC' as BleButtonAction, doublePressAction: 'SHARE_GPS_PING' as BleButtonAction, triplePressAction: 'CANCEL' as BleButtonAction, quadPressAction: 'VOICE_LIZZY' as BleButtonAction, longPressAction: 'SILENT_PANIC' as BleButtonAction, cancelDuringCountdown: true, countdownOverrideSec: 0, multiPressWindowMs: 550 }
+                },
+              ].map((preset) => (
+                <button
+                  key={preset.name}
+                  type="button"
+                  onClick={() => {
+                    setBleButtonConfig(preset.cfg);
+                    useAppStore.getState().addToast(`Applied iTAG preset: ${preset.name}`, 'success');
+                  }}
+                  className="p-2.5 rounded-xl bg-slate-900/50 hover:bg-slate-800/80 border border-slate-800 hover:border-cyan-500/40 text-left transition-all"
+                >
+                  <div className="text-[8.5px] font-black text-cyan-300 uppercase">{preset.name}</div>
+                  <div className="text-[7px] text-slate-400 mt-0.5 leading-snug">{preset.desc}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Flexible Press Bindings Grid */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             {/* 1 Press Action */}
             <div className="space-y-1 bg-slate-900/40 border border-slate-900/80 p-3 rounded-xl">
               <label className="text-[8.5px] font-bold text-slate-300 uppercase flex items-center justify-between">
-                <span>1 Press (Single Click)</span>
-                <span className="text-red-400 font-extrabold text-[7.5px]">DEFAULT: SOS</span>
+                <span>1x Press (Single Click)</span>
+                <span className="text-red-400 font-extrabold text-[7.5px]">PRIMARY</span>
               </label>
               <select
                 value={bleButtonConfig.singlePressAction}
-                onChange={e => setBleButtonConfig({ singlePressAction: e.target.value as any })}
+                onChange={e => setBleButtonConfig({ singlePressAction: e.target.value as BleButtonAction })}
                 className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[9.5px] text-slate-200 focus:outline-none focus:border-cyan-500/50"
               >
-                <option value="PANIC">🚨 Emergency SOS (10s Countdown)</option>
-                <option value="SILENT_PANIC">🔕 Silent SOS (Stealth Mode, No Sirens)</option>
-                <option value="DISABLED">⚪ Disabled (Ignore 1 press)</option>
+                {BLE_ACTION_OPTIONS.map(opt => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
               </select>
-              <p className="text-[7.5px] text-slate-500">
-                Initiates full emergency SOS countdown with audible siren and GPS broadcast.
-              </p>
+            </div>
+
+            {/* 2 Presses Action */}
+            <div className="space-y-1 bg-slate-900/40 border border-slate-900/80 p-3 rounded-xl">
+              <label className="text-[8.5px] font-bold text-slate-300 uppercase flex items-center justify-between">
+                <span>2x Presses (Double Click)</span>
+                <span className="text-cyan-400 font-extrabold text-[7.5px]">SECONDARY</span>
+              </label>
+              <select
+                value={bleButtonConfig.doublePressAction}
+                onChange={e => setBleButtonConfig({ doublePressAction: e.target.value as BleButtonAction })}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[9.5px] text-slate-200 focus:outline-none focus:border-cyan-500/50"
+              >
+                {BLE_ACTION_OPTIONS.map(opt => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* 3 Presses Action */}
+            <div className="space-y-1 bg-slate-900/40 border border-slate-900/80 p-3 rounded-xl">
+              <label className="text-[8.5px] font-bold text-slate-300 uppercase flex items-center justify-between">
+                <span>3x Presses (Triple Click)</span>
+                <span className="text-amber-400 font-extrabold text-[7.5px]">TERTIARY</span>
+              </label>
+              <select
+                value={bleButtonConfig.triplePressAction}
+                onChange={e => setBleButtonConfig({ triplePressAction: e.target.value as BleButtonAction })}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[9.5px] text-slate-200 focus:outline-none focus:border-cyan-500/50"
+              >
+                {BLE_ACTION_OPTIONS.map(opt => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* 4 Presses Action */}
+            <div className="space-y-1 bg-slate-900/40 border border-slate-900/80 p-3 rounded-xl">
+              <label className="text-[8.5px] font-bold text-slate-300 uppercase flex items-center justify-between">
+                <span>4x Rapid Presses</span>
+                <span className="text-purple-400 font-extrabold text-[7.5px]">CUSTOM</span>
+              </label>
+              <select
+                value={bleButtonConfig.quadPressAction || 'VOICE_LIZZY'}
+                onChange={e => setBleButtonConfig({ quadPressAction: e.target.value as BleButtonAction })}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[9.5px] text-slate-200 focus:outline-none focus:border-cyan-500/50"
+              >
+                {BLE_ACTION_OPTIONS.map(opt => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* Long Hold Action */}
+            <div className="space-y-1 bg-slate-900/40 border border-slate-900/80 p-3 rounded-xl">
+              <label className="text-[8.5px] font-bold text-slate-300 uppercase flex items-center justify-between">
+                <span>Long Hold (2+ Sec Press)</span>
+                <span className="text-emerald-400 font-extrabold text-[7.5px]">HOLD GESTURE</span>
+              </label>
+              <select
+                value={bleButtonConfig.longPressAction || 'SILENT_PANIC'}
+                onChange={e => setBleButtonConfig({ longPressAction: e.target.value as BleButtonAction })}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[9.5px] text-slate-200 focus:outline-none focus:border-cyan-500/50"
+              >
+                {BLE_ACTION_OPTIONS.map(opt => (
+                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* Multi-Tap Detection Timing Window */}
+            <div className="space-y-1 bg-slate-900/40 border border-slate-900/80 p-3 rounded-xl">
+              <label className="text-[8.5px] font-bold text-slate-300 uppercase block">
+                Multi-Tap Timing Window
+              </label>
+              <select
+                value={bleButtonConfig.multiPressWindowMs || 550}
+                onChange={e => setBleButtonConfig({ multiPressWindowMs: Number(e.target.value) })}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[9.5px] text-slate-200 focus:outline-none focus:border-cyan-500/50"
+              >
+                <option value={350}>350ms — Fast / Snappy</option>
+                <option value={480}>480ms — Balanced</option>
+                <option value={550}>550ms — Standard (Recommended)</option>
+                <option value={700}>700ms — Relaxed</option>
+                <option value={900}>900ms — Accessible / Slow Tap</option>
+              </select>
+            </div>
+
+            {/* SOS Countdown Duration for iTAG */}
+            <div className="space-y-1 bg-slate-900/40 border border-slate-900/80 p-3 rounded-xl">
+              <label className="text-[8.5px] font-bold text-slate-300 uppercase block">
+                iTAG SOS Countdown Duration
+              </label>
+              <select
+                value={bleButtonConfig.countdownOverrideSec ?? 10}
+                onChange={e => setBleButtonConfig({ countdownOverrideSec: Number(e.target.value) })}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[9.5px] text-slate-200 focus:outline-none focus:border-cyan-500/50"
+              >
+                <option value={0}>0s — Instant Immediate Dispatch</option>
+                <option value={5}>5 Seconds</option>
+                <option value={10}>10 Seconds [Default]</option>
+                <option value={15}>15 Seconds</option>
+              </select>
+            </div>
+
+            {/* Safety Timeout Duration */}
+            <div className="space-y-1 bg-slate-900/40 border border-slate-900/80 p-3 rounded-xl">
+              <label className="text-[8.5px] font-bold text-slate-300 uppercase block">
+                Safety Walk Timer Duration
+              </label>
+              <select
+                value={bleButtonConfig.safetyTimeoutMinutes}
+                onChange={e => setBleButtonConfig({ safetyTimeoutMinutes: Number(e.target.value) })}
+                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[9.5px] text-slate-200 focus:outline-none focus:border-cyan-500/50"
+              >
+                <option value={5}>5 Minutes (Quick transit)</option>
+                <option value={10}>10 Minutes (Short commute)</option>
+                <option value={15}>15 Minutes [Default]</option>
+                <option value={30}>30 Minutes (Extended walk)</option>
+                <option value={60}>60 Minutes (Night shift / Lone worker)</option>
+              </select>
             </div>
 
             {/* Countdown Cancel Toggle */}
             <div className="space-y-1 bg-slate-900/40 border border-slate-900/80 p-3 rounded-xl">
               <div className="flex items-center justify-between">
                 <label className="text-[8.5px] font-bold text-slate-300 uppercase">
-                  Press During 10s Countdown
+                  Press During Countdown
                 </label>
                 <label className="flex items-center space-x-1.5 cursor-pointer">
                   <span className={`text-[7.5px] font-bold ${bleButtonConfig.cancelDuringCountdown ? 'text-emerald-400' : 'text-slate-600'}`}>
@@ -874,70 +2103,7 @@ export const Settings: React.FC = () => {
                 </label>
               </div>
               <p className="text-[7.5px] text-slate-500 mt-1">
-                Pressing the button again while the 10-second countdown is ticking immediately aborts dispatch and silences all alarms directly from your pocket.
-              </p>
-            </div>
-
-            {/* 2 Presses Action */}
-            <div className="space-y-1 bg-slate-900/40 border border-slate-900/80 p-3 rounded-xl">
-              <label className="text-[8.5px] font-bold text-slate-300 uppercase flex items-center justify-between">
-                <span>2 Presses (Double Click)</span>
-                <span className="text-cyan-400 font-extrabold text-[7.5px]">UTILITY</span>
-              </label>
-              <select
-                value={bleButtonConfig.doublePressAction}
-                onChange={e => setBleButtonConfig({ doublePressAction: e.target.value as any })}
-                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[9.5px] text-slate-200 focus:outline-none focus:border-cyan-500/50"
-              >
-                <option value="FIND_PHONE">🔔 Find My Phone (Rings phone at max volume)</option>
-                <option value="CANCEL">🛡️ Cancel / Disarm Active Alert</option>
-                <option value="SAFETY_TIMEOUT">⏱️ Start Safety Walk Timeout</option>
-                <option value="NONE">⚪ None (Ignore double click)</option>
-              </select>
-              <p className="text-[7.5px] text-slate-500">
-                Triggered when two clicks are detected within a 480ms window.
-              </p>
-            </div>
-
-            {/* 3 Presses Action */}
-            <div className="space-y-1 bg-slate-900/40 border border-slate-900/80 p-3 rounded-xl">
-              <label className="text-[8.5px] font-bold text-slate-300 uppercase flex items-center justify-between">
-                <span>3 Presses (Triple Click)</span>
-                <span className="text-amber-400 font-extrabold text-[7.5px]">DEFAULT: TIMEOUT</span>
-              </label>
-              <select
-                value={bleButtonConfig.triplePressAction}
-                onChange={e => setBleButtonConfig({ triplePressAction: e.target.value as any })}
-                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[9.5px] text-slate-200 focus:outline-none focus:border-cyan-500/50"
-              >
-                <option value="SAFETY_TIMEOUT">⏱️ Start Safety Walk Timeout (Walk-Alone Timer)</option>
-                <option value="FIND_PHONE">🔔 Find My Phone (Rings phone at max volume)</option>
-                <option value="PANIC">🚨 Emergency SOS (Instant Trigger)</option>
-                <option value="DISABLED">⚪ Disabled (Ignore triple click)</option>
-              </select>
-              <p className="text-[7.5px] text-slate-500">
-                Starts safety check-in countdown. If not checked in before it expires, SOS automatically escalates.
-              </p>
-            </div>
-
-            {/* Safety Timeout Duration */}
-            <div className="space-y-1 bg-slate-900/40 border border-slate-900/80 p-3 rounded-xl">
-              <label className="text-[8.5px] font-bold text-slate-300 uppercase block">
-                Safety Timeout Duration
-              </label>
-              <select
-                value={bleButtonConfig.safetyTimeoutMinutes}
-                onChange={e => setBleButtonConfig({ safetyTimeoutMinutes: Number(e.target.value) })}
-                className="w-full bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[9.5px] text-slate-200 focus:outline-none focus:border-cyan-500/50"
-              >
-                <option value={5}>5 Minutes (Quick transit)</option>
-                <option value={10}>10 Minutes (Short commute)</option>
-                <option value={15}>15 Minutes [Default]</option>
-                <option value={30}>30 Minutes (Extended walk)</option>
-                <option value={60}>60 Minutes (Night shift / Lone worker)</option>
-              </select>
-              <p className="text-[7.5px] text-slate-500">
-                Timer length before automatic panic escalation if you fail to check in.
+                Pressing your iTAG again while countdown is ticking immediately aborts dispatch from your pocket.
               </p>
             </div>
 
@@ -960,44 +2126,53 @@ export const Settings: React.FC = () => {
                 </label>
               </div>
               <p className="text-[7.5px] text-slate-500 mt-1">
-                Phone vibrates with distinct patterns (1 long steady buzz = Disarmed, 3 pulses = Timeout armed, pulsing buzz = SOS).
+                Distinct vibration patterns confirm every pocket press without looking at your screen.
               </p>
             </div>
           </div>
 
-          {/* Interactive Hardware Click Pattern Simulator */}
+          {/* Interactive Hardware Click & Hold Pattern Simulator */}
           <div className="p-3 bg-cyan-950/20 border border-cyan-900/30 rounded-xl flex flex-col sm:flex-row items-center justify-between gap-3">
             <div className="space-y-0.5 text-center sm:text-left">
               <span className="text-[8.5px] font-bold text-cyan-400 uppercase block">
-                🧪 Test Hardware Click Sequences
+                🧪 Test Your iTAG Gestures Live
               </span>
               <p className="text-[7.5px] text-slate-400">
-                Click this button 1, 2, or 3 times rapidly to test your configured actions right in Settings.
+                Tap 1x, 2x, 3x, or 4x within {bleButtonConfig.multiPressWindowMs || 550}ms, or test Long Hold right here.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setTestClicks(prev => prev + 1);
-                handleHardwareButtonPress('SETTINGS_SIMULATOR');
-                setTimeout(() => setTestClicks(0), 1200);
-              }}
-              className="px-4 py-2 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-mono font-bold text-[9px] uppercase tracking-wider rounded-xl transition-all shadow-md active:scale-95 flex items-center gap-2"
-            >
-              <span>🔘 Click Button</span>
-              {testClicks > 0 && (
-                <span className="px-1.5 py-0.2 bg-white/20 rounded-md text-[8px] animate-pulse">
-                  {testClicks}x
-                </span>
-              )}
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setTestClicks(prev => prev + 1);
+                  handleHardwareButtonPress('SETTINGS_SIMULATOR');
+                  setTimeout(() => setTestClicks(0), (bleButtonConfig.multiPressWindowMs || 550) + 500);
+                }}
+                className="px-3.5 py-2 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-mono font-bold text-[9px] uppercase tracking-wider rounded-xl transition-all shadow-md active:scale-95 flex items-center gap-1.5"
+              >
+                <span>🔘 Tap (1x–4x)</span>
+                {testClicks > 0 && (
+                  <span className="px-1.5 py-0.2 bg-white/20 rounded-md text-[8px] animate-pulse">
+                    {testClicks}x
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleHardwareButtonPress('LONG_PRESS:SETTINGS_SIMULATOR')}
+                className="px-3 py-2 bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-emerald-300 font-mono font-bold text-[9px] uppercase tracking-wider rounded-xl transition-all active:scale-95"
+              >
+                ✋ Hold
+              </button>
+            </div>
           </div>
         </div>
         )}
 
         {/* Security PINs & Unlock Choice Section */}
-        {currentUser && (activeSection === 'ALL' || activeSection === 'SECURITY') && (
-          <div className="space-y-3 border-t border-slate-900/60 pt-4">
+        {currentUser && showBlock('SECURITY', 'security pin safe pin duress pin account password biometric face id unlock') && (
+          <div className="space-y-3 border-t border-slate-900/60 pt-4 mt-4 text-left relative z-10">
             <div className="flex items-center justify-between">
               <h4 className="text-[9px] font-bold text-slate-500 uppercase tracking-widest font-display">
                 🔒 SECURITY &amp; UNLOCK CHOICE
@@ -1132,8 +2307,8 @@ export const Settings: React.FC = () => {
         )}
 
         {/* Join Organization Workflow Section */}
-        {currentUser && (
-          <div className="space-y-3 border-t border-slate-900/60 pt-4">
+        {currentUser && showBlock('CONTACTS', 'campus security organization hub org id join membership role control room') && (
+          <div className="space-y-3 border-t border-slate-900/60 pt-4 mt-4 text-left relative z-10">
             <h4 className="text-[9px] font-bold text-slate-500 uppercase tracking-widest font-display">
               🏢 CAMPUS / SECURITY ORGANIZATION HUB
             </h4>
@@ -1227,14 +2402,14 @@ export const Settings: React.FC = () => {
 
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       if (!orgIdInput.trim()) {
                         useAppStore.getState().addToast("Please enter an Organization ID code.", "warn");
                         return;
                       }
-                      const res = requestJoinOrganization(currentUser.id, orgIdInput.toUpperCase().trim(), selectedJoinRole);
+                      const res = await requestJoinOrganization(currentUser.id, orgIdInput.toUpperCase().trim(), selectedJoinRole);
                       if (res.success) {
-                        useAppStore.getState().addToast(`Membership request as ${selectedJoinRole} submitted! Waiting for admin approval.`, "success");
+                        useAppStore.getState().addToast(`Membership request sent to ${res.orgName || orgIdInput.toUpperCase().trim()} as ${selectedJoinRole}. Organization notified!`, "success");
                         setOrgIdInput('');
                       } else {
                         useAppStore.getState().addToast(res.error || "Failed to submit membership request.", "error");
@@ -1259,8 +2434,8 @@ export const Settings: React.FC = () => {
         )}
 
         {/* User Dedicated Gateway & Personal Twilio Telephony Configuration */}
-        {currentUser && (
-          <div className="space-y-3 border-t border-slate-900/60 pt-4">
+        {currentUser && showBlock('ADVANCED', 'cellular twilio gateway credentials account sid auth token sender phone number') && (
+          <div className="space-y-3 border-t border-slate-900/60 pt-4 mt-4 text-left relative z-10">
             <div className="flex items-center justify-between">
               <h4 className="text-[9px] font-bold text-slate-500 uppercase tracking-widest font-display">
                 📡 CELLULAR & TWILIO GATEWAY CREDENTIALS
@@ -1372,6 +2547,7 @@ export const Settings: React.FC = () => {
         )}
 
       {/* Fleet, Camera, & Drone Integrations */}
+      {showBlock('HARDWARE', 'fleet tracking patrol vehicles hikvision onvif camera linking drone deployment 24hrsdroneforce') && (
       <div className="space-y-4 text-left border-t border-slate-900 pt-4 mt-4 relative z-10 font-mono">
         <h4 className="text-[9px] font-bold text-slate-500 font-display uppercase tracking-widest">
           🚁 FLEET, CAMERA & DRONE MODULES
@@ -1457,8 +2633,10 @@ export const Settings: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
 
       {/* System Updates Section */}
+      {showBlock('ADVANCED', 'system updates ota over the air apk upgrade build version') && (
       <div className="space-y-3 text-left border-t border-slate-900 pt-4 mt-4 relative z-10">
         <div className="flex justify-between items-center">
           <h4 className="text-[9px] font-bold text-slate-500 font-display uppercase tracking-widest">
@@ -1495,9 +2673,10 @@ export const Settings: React.FC = () => {
           </button>
         </div>
       </div>
+      )}
 
       {/* Android Screen Wake, Lock-Screen Overlay & Battery Survival */}
-      {(activeSection === 'ALL' || activeSection === 'PRIVACY') && (
+      {showBlock('SECURITY', 'lock screen overlay device survival screen wake battery optimization killer exemption app permissions setup wizard') && (
       <div className="space-y-3 text-left border-t border-slate-900 pt-4 mt-4 relative z-10 font-mono">
         <div className="flex justify-between items-center">
           <h4 className="text-[9px] font-bold text-slate-500 font-display uppercase tracking-widest">
@@ -1568,6 +2747,7 @@ export const Settings: React.FC = () => {
       )}
 
       {/* Cloudflare Private DNS Configuration */}
+      {showBlock('SECURITY', 'cloudflare private dns shield tls port 853 hostname') && (
       <div className="space-y-3 text-left border-t border-slate-900 pt-4 mt-4 relative z-10 font-mono">
         <div className="flex justify-between items-center">
           <h4 className="text-[9px] font-bold text-slate-500 font-display uppercase tracking-widest">
@@ -1599,8 +2779,10 @@ export const Settings: React.FC = () => {
           </p>
         </div>
       </div>
+      )}
 
       {/* Interactive Audit Logs Ledger */}
+      {showBlock('ADVANCED', 'interactive audit logs ledger events system ble gps dispatch security') && (
       <div className="space-y-3 text-left border-t border-slate-900 pt-4 mt-4 relative z-10">
         <div className="flex justify-between items-center">
           <h4 className="text-[9px] font-bold text-slate-500 font-display uppercase tracking-widest">
@@ -1664,6 +2846,29 @@ export const Settings: React.FC = () => {
           )}
         </div>
       </div>
+      )}
+
+      {/* POPIA Privacy, Data Deletion & Emergency Disclaimer */}
+      {showBlock('SECURITY', 'popia privacy legal terms data deletion emergency disclaimer 10111 112') && (
+      <div className="border-t border-slate-900 pt-4 mt-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-left relative z-10">
+        <div>
+          <h4 className="text-[9px] font-bold text-slate-300 font-mono uppercase tracking-widest">
+            POPIA Privacy &amp; Emergency Terms
+          </h4>
+          <p className="text-[9px] text-slate-500 mt-0.5">
+            SafetyLink does not replace 10111, 112, or 10177. View data handling and deletion rights.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowPopiaModal(true)}
+          className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-emerald-400 font-mono font-bold text-[9px] uppercase tracking-wider cursor-pointer shrink-0"
+        >
+          View Privacy &amp; Terms
+        </button>
+      </div>
+      )}
+      <PopiaLegalModal open={showPopiaModal} onClose={() => setShowPopiaModal(false)} />
     </motion.div>
   );
 };

@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { ASSETS } from '../../utils/cloudinary';
+import { AlertTriangle, Check, Download, Globe, Monitor, Package, Search, Smartphone } from 'lucide-react';
+import { ASSETS, ACTION_VIDEOS, vid, vidPoster } from '../../utils/cloudinary';
+import { useReleaseChannels } from '../../hooks/useReleaseChannels';
 
 interface Props {
   onLogin?: () => void;
@@ -18,7 +20,8 @@ interface ReleaseItem {
   isLatest?: boolean;
 }
 
-export function DownloadPage({ onLogin, onRegisterUser, onRegisterOrg, navigate }: Props) {
+export function DownloadPage({ onLogin }: Props) {
+  const channels = useReleaseChannels();
   const [releases, setReleases] = useState<ReleaseItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [latestRelease, setLatestRelease] = useState<ReleaseItem | null>(null);
@@ -26,7 +29,6 @@ export function DownloadPage({ onLogin, onRegisterUser, onRegisterOrg, navigate 
 
   useEffect(() => {
     const xhr = new XMLHttpRequest();
-    // Fetch recent releases
     xhr.open('GET', 'https://api.github.com/repos/Charesmagna/SafetyLink-Core/releases?per_page=35', true);
     xhr.setRequestHeader('Accept', 'application/vnd.github.v3+json');
     xhr.timeout = 10000;
@@ -34,20 +36,25 @@ export function DownloadPage({ onLogin, onRegisterUser, onRegisterOrg, navigate 
       try {
         const rawList = JSON.parse(xhr.responseText);
         if (Array.isArray(rawList)) {
-          // Strictly filter for high-capacity, fully-compiled APK releases (file size > 80 MB)
-          // to ensure zero incomplete builds or stripped stubs are shown to users.
           const qualified: ReleaseItem[] = [];
 
           rawList.forEach((r, idx) => {
             if (!r.assets || !Array.isArray(r.assets)) return;
-            const apkAsset = r.assets.find((a: any) => a.name && a.name.endsWith('.apk') && a.size > 80 * 1024 * 1024);
-            const exeAsset = r.assets.find((a: any) => a.name && a.name.endsWith('.exe'));
+            const apkAsset = r.assets.find((a: { name?: string; size?: number }) => a.name && a.name.endsWith('.apk') && (a.size || 0) > 80 * 1024 * 1024);
+            const exeAsset = r.assets.find((a: { name?: string }) => a.name && a.name.endsWith('.exe'));
 
             if (apkAsset) {
+              const rawTag = String(r.tag_name || 'v1.1');
+              const isBetaTag = /beta|exp|v2/i.test(rawTag) || /beta|experimental/i.test(String(r.name || ''));
+              const cleanName = isBetaTag
+                ? `SafetyLink Beta (${rawTag})`
+                : `SafetyLink APK (${rawTag})`;
               qualified.push({
-                version: r.tag_name || 'latest',
-                name: r.name || `SafetyLink Core ${r.tag_name}`,
-                publishedAt: r.published_at ? new Date(r.published_at).toLocaleDateString('en-ZA', { year: 'numeric', month: 'short', day: 'numeric' }) : 'Verified Build',
+                version: rawTag,
+                name: cleanName,
+                publishedAt: r.published_at
+                  ? new Date(r.published_at).toLocaleDateString('en-ZA', { year: 'numeric', month: 'short', day: 'numeric' })
+                  : 'Verified Build',
                 sizeMb: (apkAsset.size / (1024 * 1024)).toFixed(1),
                 apkUrl: apkAsset.browser_download_url,
                 exeUrl: exeAsset?.browser_download_url,
@@ -60,12 +67,11 @@ export function DownloadPage({ onLogin, onRegisterUser, onRegisterOrg, navigate 
             setReleases(qualified);
             setLatestRelease(qualified[0]);
           } else {
-            // High reliability fallback with current signed release
             const fallback: ReleaseItem = {
-              version: 'Latest',
-              name: 'SafetyLink Core (latest release)',
-              publishedAt: 'Latest',
-              sizeMb: '',
+              version: 'v1.1.1222',
+              name: 'SafetyLink APK',
+              publishedAt: 'Verified Release',
+              sizeMb: '105.4',
               apkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk',
               isLatest: true,
             };
@@ -83,324 +89,316 @@ export function DownloadPage({ onLogin, onRegisterUser, onRegisterOrg, navigate 
     xhr.send();
   }, []);
 
-  const filteredReleases = releases.filter(r => 
-    r.version.toLowerCase().includes(searchFilter.toLowerCase()) || 
-    r.name.toLowerCase().includes(searchFilter.toLowerCase())
+  const filteredReleases = releases.filter(
+    (r) =>
+      r.version.toLowerCase().includes(searchFilter.toLowerCase()) ||
+      r.name.toLowerCase().includes(searchFilter.toLowerCase())
   );
 
+  const v1ApkUrl = channels.stable.apkUrl;
+  const betaApkUrl = channels.testing.apkUrl;
+  const desktopExeUrl = latestRelease?.exeUrl || channels.desktopExe.url;
+  const stableTag = channels.stable.version;
+  const testingTag = channels.testing.version;
+
   return (
-    <div style={{ background: 'transparent', color: '#f0f4f8', fontFamily: "'Inter',system-ui,sans-serif", minHeight: '100vh' }}>
-      
-      {/* ── HEADER ── */}
-      <section style={{ padding: '80px 40px 60px', background: '#ffffff', borderBottom: '1px solid #d1fae5' }}>
-        <div style={{ maxWidth: '1160px', margin: '0 auto', color: '#0f172a' }}>
-          <div style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: '10px', letterSpacing: '.18em', color: '#059669', marginBottom: '16px', fontWeight: 700 }}>
-            // OFFICIAL DOWNLOAD HUB · SECURE DISTRIBUTION
-          </div>
-          <h1 style={{ fontSize: 'clamp(36px,6vw,72px)', fontWeight: 900, letterSpacing: '-.04em', lineHeight: .95, marginBottom: '20px', color: '#0f172a' }}>
-            Deploy SafetyLink.<br />
-            <span style={{ color: '#059669', fontStyle: 'italic' }}>Verified software packages.</span>
-          </h1>
-          <p style={{ fontSize: '15px', color: '#475569', maxWidth: '640px', lineHeight: 1.7, marginBottom: '24px' }}>
-            Direct access to official Version 1 production builds and Version 1.1 Beta test builds for Android devices and Windows Dispatch Control rooms.
-          </p>
-
-          <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', background: '#ecfdf5', border: '1px solid #a7f3d0', padding: '6px 14px', borderRadius: '6px', fontSize: '11px', color: '#059669', fontWeight: 700, fontFamily: "'JetBrains Mono',monospace" }}>
-              <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: '#059669', display: 'inline-block' }}></span>
-              SIGNED ANDROID BUILDS
-            </span>
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', background: '#f8fafc', border: '1px solid #e2e8f0', padding: '6px 14px', borderRadius: '6px', fontSize: '11px', color: '#475569', fontWeight: 600, fontFamily: "'JetBrains Mono',monospace" }}>
-              VERSION 1 &amp; VERSION 1.1 BETA
-            </span>
-          </div>
-        </div>
-      </section>
-
-      {/* ── PRIMARY CHANNELS (CARDS) ── */}
-      <section style={{ padding: '60px 40px', background: '#f8fafc', borderBottom: '1px solid #e2e8f0' }}>
-        <div style={{ maxWidth: '1160px', margin: '0 auto', color: '#0f172a' }}>
-          <div style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: '10px', letterSpacing: '.18em', color: '#059669', marginBottom: '16px', fontWeight: 700 }}>
-            // AVAILABLE CHANNELS
-          </div>
-          <h2 style={{ fontSize: 'clamp(24px,4vw,40px)', fontWeight: 900, marginBottom: '36px', color: '#0f172a' }}>
-            SafetyLink Releases
-          </h2>
-
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: '24px' }}>
-            {/* Version 1 Production APK */}
-            <div style={{ background: '#ffffff', border: '1px solid #a7f3d0', borderRadius: '16px', padding: '32px', display: 'flex', flexDirection: 'column', gap: '16px', position: 'relative', overflow: 'hidden', boxShadow: '0 6px 24px rgba(5,150,105,0.06)' }}>
-              <div style={{ position: 'absolute', top: '16px', right: '16px', background: '#ecfdf5', color: '#059669', border: '1px solid #a7f3d0', fontSize: '10px', fontWeight: 800, padding: '4px 10px', borderRadius: '999px', fontFamily: "'JetBrains Mono',monospace" }}>
-                VERSION 1 (LIVE)
-              </div>
-              <div style={{ fontSize: '2.5rem' }}>📱</div>
-              <div>
-                <h3 style={{ fontSize: '20px', fontWeight: 800, marginBottom: '4px', color: '#0f172a' }}>SafetyLink Version 1</h3>
-                <p style={{ fontSize: '12px', color: '#059669', fontFamily: "'JetBrains Mono',monospace", fontWeight: 700 }}>
-                  {latestRelease?.version || 'v1.0'} · Production Android APK
-                </p>
-              </div>
-              <p style={{ fontSize: '13px', color: '#475569', lineHeight: 1.6, flex: 1 }}>
-                Official stable Android APK featuring foreground keepalive service, iTAG Bluetooth keyfob monitoring, native SMS/Call dispatch, and home screen widgets.
-              </p>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                <a
-                  href={latestRelease?.apkUrl || 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk'}
-                  download
-                  style={{
-                    background: '#059669',
-                    color: '#ffffff',
-                    fontWeight: 800,
-                    fontSize: '12px',
-                    letterSpacing: '.06em',
-                    padding: '14px 20px',
-                    borderRadius: '8px',
-                    textAlign: 'center',
-                    textDecoration: 'none',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '8px',
-                    boxShadow: '0 4px 16px rgba(5,150,105,0.22)',
-                  }}
-                >
-                  <span>⬇️</span> DOWNLOAD VERSION 1 (APK)
-                </a>
-              </div>
+    <div className="min-h-screen bg-white dark:bg-[#071124] text-slate-900 dark:text-slate-100 transition-colors">
+      {/* ── HEADER WITH UNIVERSAL SAFETYLINK LOGO & LIVE VISUAL ACTION PREVIEW ── */}
+      <section className="py-12 sm:py-16 px-4 sm:px-6 bg-gradient-to-b from-emerald-50/70 to-white dark:from-[#0d1b34]/85 dark:to-[#071124] border-b border-slate-200 dark:border-slate-800">
+        <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+          <div className="lg:col-span-7">
+            <div className="flex items-center gap-3 mb-4">
+              <img
+                src={ASSETS.logo}
+                alt="SafetyLink Logo"
+                className="h-10 w-auto object-contain drop-shadow-[0_4px_12px_rgba(16,185,129,0.3)]"
+              />
+              <span className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                Download Hub · {stableTag}
+              </span>
             </div>
-
-            {/* Version 1.1 Beta */}
-            <div style={{ background: '#ffffff', border: '1px solid #fde68a', borderRadius: '16px', padding: '32px', display: 'flex', flexDirection: 'column', gap: '16px', position: 'relative', overflow: 'hidden', boxShadow: '0 6px 24px rgba(245,158,11,0.06)' }}>
-              <div style={{ position: 'absolute', top: '16px', right: '16px', background: '#fffbeb', color: '#d97706', border: '1px solid #fde68a', fontSize: '10px', fontWeight: 800, padding: '4px 10px', borderRadius: '999px', fontFamily: "'JetBrains Mono',monospace" }}>
-                VERSION 1.1 BETA
+            <h1 className="font-display text-3xl sm:text-5xl font-extrabold tracking-tight text-slate-900 dark:text-white leading-tight mb-4">
+              Deploy SafetyLink across Android, Windows &amp; Web.
+            </h1>
+            <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300 max-w-2xl leading-relaxed">
+              Download SafetyLink APK for Android alongside Windows Control Desk EXE and the instant Web App.
+            </p>
+          </div>
+          <div className="lg:col-span-5">
+            <div className="relative rounded-2xl overflow-hidden border border-emerald-500/30 bg-slate-950 shadow-2xl">
+              <video
+                src={vid(ACTION_VIDEOS.liveActionShowcase)}
+                poster={vidPoster(ACTION_VIDEOS.liveActionShowcase)}
+                autoPlay
+                muted
+                loop
+                playsInline
+                preload="metadata"
+                className="w-full h-52 sm:h-56 object-cover block"
+              />
+              <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-slate-950/80 via-transparent to-transparent" />
+              <div className="pointer-events-none absolute top-3 left-3 flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950/80 backdrop-blur-md border border-emerald-400/35">
+                <img src={ASSETS.logo} alt="SafetyLink" className="h-4 w-auto object-contain" />
+                <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                  SAFETYLINK LIVE
+                </span>
               </div>
-              <div style={{ fontSize: '2.5rem' }}>🧪</div>
-              <div>
-                <h3 style={{ fontSize: '20px', fontWeight: 800, marginBottom: '4px', color: '#0f172a' }}>SafetyLink Version 1.1 Beta</h3>
-                <p style={{ fontSize: '12px', color: '#d97706', fontFamily: "'JetBrains Mono',monospace", fontWeight: 700 }}>
-                  Early Testing Channel · Unreleased Enhancements
-                </p>
-              </div>
-              <p style={{ fontSize: '13px', color: '#475569', lineHeight: 1.6, flex: 1 }}>
-                Dedicated beta build for validating upcoming updates prior to Version 1 promotion. Recommended for testing devices only.
-              </p>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                <a
-                  href="https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/beta/safetylink.apk"
-                  download
-                  style={{
-                    background: '#f59e0b',
-                    color: '#0f172a',
-                    fontWeight: 800,
-                    fontSize: '12px',
-                    letterSpacing: '.06em',
-                    padding: '14px 20px',
-                    borderRadius: '8px',
-                    textAlign: 'center',
-                    textDecoration: 'none',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '8px',
-                  }}
-                >
-                  <span>🧪</span> DOWNLOAD VERSION 1.1 BETA
-                </a>
-              </div>
-            </div>
-
-            {/* Windows Control Room */}
-            <div style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(14,165,233,0.25)', borderRadius: '16px', padding: '32px', display: 'flex', flexDirection: 'column', gap: '16px', position: 'relative' }}>
-              <div style={{ position: 'absolute', top: '16px', right: '16px', background: 'rgba(14,165,233,0.15)', color: '#0ea5e9', border: '1px solid rgba(14,165,233,0.3)', fontSize: '10px', fontWeight: 800, padding: '4px 10px', borderRadius: '999px', fontFamily: "'JetBrains Mono',monospace" }}>
-                DESKTOP COMMAND
-              </div>
-              <div style={{ fontSize: '2.5rem' }}>💻</div>
-              <div>
-                <h3 style={{ fontSize: '20px', fontWeight: 800, marginBottom: '4px' }}>Windows Dispatch EXE</h3>
-                <p style={{ fontSize: '12px', color: '#0ea5e9', fontFamily: "'JetBrains Mono',monospace", fontWeight: 700 }}>
-                  Control Room & Security Desk Application
-                </p>
-              </div>
-              <p style={{ fontSize: '13px', color: '#8892a4', lineHeight: 1.6, flex: 1 }}>
-                High-capacity multi-screen command console for security control rooms, estate managers, and dispatch centers. Operates with local offline GIS map caching.
-              </p>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                <a
-                  href="https://github.com/Charesmagna/SafetyLink-Core/releases/latest"
-                  target="_blank"
-                  rel="noreferrer"
-                  style={{
-                    background: 'rgba(14,165,233,0.15)',
-                    color: '#0ea5e9',
-                    border: '1px solid rgba(14,165,233,0.4)',
-                    fontWeight: 800,
-                    fontSize: '12px',
-                    letterSpacing: '.06em',
-                    padding: '14px 20px',
-                    borderRadius: '8px',
-                    textAlign: 'center',
-                    textDecoration: 'none',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '8px',
-                  }}
-                >
-                  <span>💻</span> GET WINDOWS COMMAND DECK
-                </a>
-              </div>
-            </div>
-
-            {/* Instant PWA */}
-            <div style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(167,139,250,0.25)', borderRadius: '16px', padding: '32px', display: 'flex', flexDirection: 'column', gap: '16px', position: 'relative' }}>
-              <div style={{ position: 'absolute', top: '16px', right: '16px', background: 'rgba(167,139,250,0.15)', color: '#a78bfa', border: '1px solid rgba(167,139,250,0.3)', fontSize: '10px', fontWeight: 800, padding: '4px 10px', borderRadius: '999px', fontFamily: "'JetBrains Mono',monospace" }}>
-                UNIVERSAL WEB
-              </div>
-              <div style={{ fontSize: '2.5rem' }}>🌐</div>
-              <div>
-                <h3 style={{ fontSize: '20px', fontWeight: 800, marginBottom: '4px' }}>Progressive Web App</h3>
-                <p style={{ fontSize: '12px', color: '#a78bfa', fontFamily: "'JetBrains Mono',monospace", fontWeight: 700 }}>
-                  iOS Safari · Android Chrome · Desktop Edge
-                </p>
-              </div>
-              <p style={{ fontSize: '13px', color: '#8892a4', lineHeight: 1.6, flex: 1 }}>
-                Instant deployment directly inside any modern browser. Supports offline service workers, local audio alarm playback, and home screen installation.
-              </p>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                <a
-                  href="https://safetylink.online"
-                  target="_blank"
-                  rel="noreferrer"
-                  style={{
-                    background: 'rgba(167,139,250,0.15)',
-                    color: '#a78bfa',
-                    border: '1px solid rgba(167,139,250,0.4)',
-                    fontWeight: 800,
-                    fontSize: '12px',
-                    letterSpacing: '.06em',
-                    padding: '14px 20px',
-                    borderRadius: '8px',
-                    textAlign: 'center',
-                    textDecoration: 'none',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: '8px',
-                  }}
-                >
-                  <span>🌐</span> LAUNCH WEB APP (PWA)
-                </a>
+              <div className="pointer-events-none absolute bottom-3 left-3 right-3 text-xs font-semibold text-white">
+                Pocket BLE · Zero-Airtime USSD · Instant Dispatch
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      {/* ── FILTERED HIGH-CAPACITY RELEASES CATALOGUE ── */}
-      <section style={{ padding: '60px 40px', background: 'rgba(7,10,15,0.65)', backdropFilter: 'blur(12px)' }}>
-        <div style={{ maxWidth: '1160px', margin: '0 auto' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: '20px', marginBottom: '28px' }}>
+      {/* ── OFFICIAL PRODUCTION CHANNELS (VERSION 1 FLAGSHIP + WINDOWS + WEB) ── */}
+      <section className="py-14 px-4 sm:px-6 bg-slate-50/70 dark:bg-[#050d1c] border-b border-slate-200 dark:border-slate-800">
+        <div className="max-w-6xl mx-auto">
+          <div className="mb-8">
+            <p className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 mb-1">
+              Recommended Production Releases
+            </p>
+            <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">
+              SafetyLink Official Downloads
+            </h2>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+            {/* Flagship Card — SafetyLink Version 1 Official Stable (Dominant Focal Anchor) */}
+            <div className="lg:col-span-6 p-7 rounded-3xl bg-white dark:bg-[#0d1b34] border-2 border-emerald-600 dark:border-emerald-500 shadow-lg shadow-emerald-950/10 flex flex-col justify-between gap-6">
+              <div className="space-y-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                    <Smartphone size={24} />
+                  </div>
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-300 font-mono">
+                    ANDROID APP
+                  </span>
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="font-display text-2xl font-extrabold text-slate-900 dark:text-white">
+                      SafetyLink APK
+                    </h3>
+                    <span className="px-2.5 py-0.5 rounded-md bg-emerald-600/15 border border-emerald-500/40 text-emerald-700 dark:text-emerald-300 font-mono text-xs font-bold">
+                      {stableTag}
+                    </span>
+                  </div>
+                  <p className="text-xs font-mono text-emerald-700 dark:text-emerald-400 mt-1">
+                    Signed Android Release · {stableTag}
+                  </p>
+                </div>
+
+                <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Our official consumer &amp; responder Android app for daily protection:
+                </p>
+                <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-700 dark:text-slate-200">
+                  {[
+                    'ZeroLink Offline USSD + FCM Loud Alarm',
+                    'Real Native SMS & Stay-on-Screen Voice Dispatch',
+                    'BLE iTag Keyfob Triggers & Auto-Reconnect',
+                    '1-Way & 2-Way QR Contact Linking',
+                    'Live Local Safety Feed & Crime Hotspots',
+                    'Unified Light/Dark Theme & POPIA Vault',
+                  ].map((feat) => (
+                    <li key={feat} className="flex items-start gap-2">
+                      <Check size={14} className="text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                      <span>{feat}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <div className="space-y-2">
+                <a
+                  href={v1ApkUrl}
+                  download={`SafetyLink-${stableTag}.apk`}
+                  className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-sm font-extrabold flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/25 no-underline transition-all"
+                >
+                  <Download size={17} />
+                  <span>Download SafetyLink APK ({stableTag})</span>
+                </a>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center font-mono">
+                  SafetyLink APK · {stableTag} · Android 8.0+ · Signed Build
+                </p>
+              </div>
+            </div>
+
+            {/* Windows Control Room EXE */}
+            <div className="lg:col-span-3 p-6 rounded-2xl bg-white dark:bg-[#0d1b34] border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col justify-between gap-5">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="w-11 h-11 rounded-xl bg-sky-50 dark:bg-sky-500/15 text-sky-600 dark:text-sky-400 flex items-center justify-center">
+                    <Monitor size={22} />
+                  </div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-sky-600 dark:text-sky-400 font-mono">
+                    WINDOWS EXE
+                  </span>
+                </div>
+                <div>
+                  <h3 className="font-display text-lg font-extrabold text-slate-900 dark:text-white">
+                    Windows Dispatch EXE
+                  </h3>
+                  <p className="text-xs font-mono text-sky-600 dark:text-sky-400 mt-0.5">
+                    Control Room &amp; Security Desk
+                  </p>
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Multi-screen desktop command console for security control rooms, estate gates, and dispatch supervisors with offline map caching and Hikvision CCTV view.
+                </p>
+              </div>
+              <a
+                href={desktopExeUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="w-full py-3 px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold flex items-center justify-center gap-2 no-underline transition-colors"
+              >
+                <Monitor size={15} />
+                <span>Get Windows EXE</span>
+              </a>
+            </div>
+
+            {/* Progressive Web App */}
+            <div className="lg:col-span-3 p-6 rounded-2xl bg-white dark:bg-[#0d1b34] border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col justify-between gap-5">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="w-11 h-11 rounded-xl bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
+                    <Globe size={22} />
+                  </div>
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 font-mono">
+                    WEB / PWA
+                  </span>
+                </div>
+                <div>
+                  <h3 className="font-display text-lg font-extrabold text-slate-900 dark:text-white">
+                    Progressive Web App
+                  </h3>
+                  <p className="text-xs font-mono text-indigo-600 dark:text-indigo-400 mt-0.5">
+                    iOS Safari · Chrome · Edge
+                  </p>
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Run immediately inside any modern browser with offline service workers, synced Light/Dark themes, and instant home-screen install.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onLogin?.()}
+                className="w-full py-3 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors"
+              >
+                <Globe size={15} />
+                <span>Launch Web App</span>
+              </button>
+            </div>
+          </div>
+
+          {/* ── SUBTLE BETA TESTING SECTION (DOWNLOAD HUB ONLY) ── */}
+          <details className="mt-6 rounded-xl border border-slate-200/70 dark:border-slate-800/80 bg-slate-100/50 dark:bg-slate-900/35 px-4 py-2.5 text-slate-500 dark:text-slate-400">
+            <summary className="cursor-pointer select-none flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-300">
+              <span className="inline-flex items-center gap-2">
+                <AlertTriangle size={13} className="text-slate-400 dark:text-slate-500 shrink-0" />
+                <span>SafetyLink Beta ({testingTag})</span>
+              </span>
+              <span className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                For Testing
+              </span>
+            </summary>
+            <div className="mt-3 pt-3 border-t border-slate-200/80 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed max-w-2xl">
+                Notice: This beta build is for testing upcoming changes and may be less reliable than the main release. For everyday use, install <strong className="text-slate-700 dark:text-slate-200">SafetyLink APK</strong> above.
+              </p>
+              <a
+                href={betaApkUrl}
+                download={`SafetyLink-Beta-${testingTag}.apk`}
+                className="shrink-0 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white text-[11px] font-mono no-underline text-center transition-colors"
+              >
+                Download Beta ({testingTag})
+              </a>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      {/* ── VERIFIED PRODUCTION RELEASE ARCHIVE ── */}
+      <section className="py-14 px-4 sm:px-6 bg-white dark:bg-[#071124] border-b border-slate-200 dark:border-slate-800">
+        <div className="max-w-6xl mx-auto">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 mb-6">
             <div>
-              <div style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: '10px', letterSpacing: '.18em', color: '#00e676', marginBottom: '10px' }}>
-                // VERIFIED PRODUCTION ARCHIVE
-              </div>
-              <h2 style={{ fontSize: 'clamp(22px,3.5vw,36px)', fontWeight: 900 }}>
+              <p className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 mb-1">
+                Verified Production Archive
+              </p>
+              <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white">
                 High-Capacity Release Catalog
               </h2>
-              <p style={{ fontSize: '13px', color: '#8892a4', marginTop: '6px' }}>
-                Showing only verified production APKs compiled with complete background services (&gt; 80 MB).
+              <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
+                Showing verified production APKs compiled with complete background services (&gt; 80 MB).
               </p>
             </div>
 
-            <div style={{ width: '100%', maxWidth: '300px' }}>
+            <div className="relative w-full sm:w-72">
+              <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
-                placeholder="Search releases (e.g. v1.1.9)..."
+                placeholder="Search releases (e.g. v1.1)..."
                 value={searchFilter}
                 onChange={(e) => setSearchFilter(e.target.value)}
-                style={{
-                  width: '100%',
-                  background: 'rgba(255,255,255,0.04)',
-                  border: '1px solid rgba(255,255,255,0.1)',
-                  borderRadius: '8px',
-                  padding: '10px 14px',
-                  color: '#fff',
-                  fontSize: '13px',
-                  outline: 'none',
-                  fontFamily: "'JetBrains Mono',monospace",
-                }}
+                className="w-full pl-9 pr-3 py-2.5 rounded-xl bg-slate-50 dark:bg-[#0d1b34] border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-500"
               />
             </div>
           </div>
 
           {loading ? (
-            <div style={{ textAlign: 'center', padding: '60px', color: '#8892a4' }}>
-              <div style={{ width: '32px', height: '32px', border: '3px solid rgba(0,230,118,0.2)', borderTopColor: '#00e676', borderRadius: '50%', animation: 'spin 1s linear infinite', margin: '0 auto 16px' }} />
-              <p style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: '12px' }}>Loading verified release manifest...</p>
+            <div className="py-16 text-center text-slate-500 dark:text-slate-400">
+              <div className="w-8 h-8 border-2 border-emerald-500/20 border-t-emerald-600 rounded-full animate-spin mx-auto mb-3" />
+              <p className="font-mono text-xs">Loading verified release manifest...</p>
             </div>
           ) : filteredReleases.length === 0 ? (
-            <div style={{ padding: '40px', textAlign: 'center', background: 'rgba(255,255,255,0.02)', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.06)' }}>
-              <p style={{ color: '#8892a4', fontSize: '14px' }}>No production releases matching "{searchFilter}".</p>
+            <div className="p-10 text-center rounded-2xl bg-slate-50 dark:bg-[#0d1b34] border border-slate-200 dark:border-slate-800">
+              <p className="text-sm text-slate-500 dark:text-slate-400">No production releases matching &ldquo;{searchFilter}&rdquo;.</p>
             </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+            <div className="space-y-3">
               {filteredReleases.map((rel, idx) => (
                 <div
                   key={rel.version + idx}
-                  style={{
-                    background: rel.isLatest ? 'rgba(0,230,118,0.04)' : 'rgba(255,255,255,0.02)',
-                    border: rel.isLatest ? '1px solid rgba(0,230,118,0.3)' : '1px solid rgba(255,255,255,0.07)',
-                    borderRadius: '12px',
-                    padding: '18px 24px',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    flexWrap: 'wrap',
-                    gap: '16px',
-                  }}
+                  className={`p-4 sm:p-5 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${
+                    rel.isLatest
+                      ? 'bg-emerald-50/50 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/30'
+                      : 'bg-slate-50/60 dark:bg-[#0d1b34] border-slate-200 dark:border-slate-800'
+                  }`}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '16px', minWidth: '240px' }}>
-                    <div style={{ width: '36px', height: '36px', borderRadius: '8px', background: rel.isLatest ? 'rgba(0,230,118,0.15)' : 'rgba(255,255,255,0.04)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '18px' }}>
-                      📦
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-white dark:bg-[#071124] border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0 text-emerald-700 dark:text-emerald-400">
+                      <Package size={18} />
                     </div>
-                    <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <span style={{ fontWeight: 800, fontSize: '15px' }}>{rel.name}</span>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-display font-bold text-sm sm:text-base text-slate-900 dark:text-white truncate">
+                          {rel.name}
+                        </span>
                         {rel.isLatest && (
-                          <span style={{ background: '#00e676', color: '#020617', fontSize: '9px', fontWeight: 900, padding: '2px 6px', borderRadius: '4px', textTransform: 'uppercase', letterSpacing: '.05em' }}>
-                            LATEST STABLE
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-emerald-600 text-white">
+                            Latest
                           </span>
                         )}
                       </div>
-                      <div style={{ fontSize: '11px', color: '#8892a4', fontFamily: "'JetBrains Mono',monospace", marginTop: '2px' }}>
-                        Released: {rel.publishedAt} · Size: {rel.sizeMb} MB · Signed Package
+                      <div className="text-xs text-slate-500 dark:text-slate-400 font-mono mt-0.5 tabular-nums">
+                        Released: {rel.publishedAt} · Size: {rel.sizeMb} MB · Signed APK
                       </div>
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                    <a
-                      href={rel.apkUrl}
-                      download
-                      style={{
-                        background: rel.isLatest ? '#00e676' : 'rgba(255,255,255,0.08)',
-                        color: rel.isLatest ? '#020617' : '#f0f4f8',
-                        padding: '8px 16px',
-                        borderRadius: '6px',
-                        fontSize: '11px',
-                        fontWeight: 700,
-                        letterSpacing: '.05em',
-                        textDecoration: 'none',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '6px',
-                        fontFamily: "'JetBrains Mono',monospace",
-                        transition: 'opacity .15s',
-                      }}
-                    >
-                      <span>⬇️</span> DOWNLOAD APK
-                    </a>
-                  </div>
+                  <a
+                    href={rel.apkUrl}
+                    download
+                    className={`px-4 py-2.5 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-2 no-underline shrink-0 transition-colors ${
+                      rel.isLatest
+                        ? 'bg-emerald-700 hover:bg-emerald-800 text-white'
+                        : 'bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90'
+                    }`}
+                  >
+                    <Download size={14} />
+                    <span>Download APK</span>
+                  </a>
                 </div>
               ))}
             </div>
@@ -408,54 +406,52 @@ export function DownloadPage({ onLogin, onRegisterUser, onRegisterOrg, navigate 
         </div>
       </section>
 
-      {/* ── INSTALLATION INSTRUCTIONS ── */}
-      <section style={{ padding: '60px 40px', background: '#0d1117', borderTop: '1px solid rgba(255,255,255,.07)' }}>
-        <div style={{ maxWidth: '1160px', margin: '0 auto' }}>
-          <div style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: '10px', letterSpacing: '.18em', color: '#0ea5e9', marginBottom: '16px' }}>
-            // INSTALLATION GUIDE
-          </div>
-          <h2 style={{ fontSize: 'clamp(22px,3.5vw,36px)', fontWeight: 900, marginBottom: '24px' }}>
-            How to Install SafetyLink on Android
+      {/* ── ANDROID INSTALLATION GUIDE ── */}
+      <section className="py-14 px-4 sm:px-6 bg-slate-50/70 dark:bg-[#050d1c]">
+        <div className="max-w-6xl mx-auto">
+          <p className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 mb-1">
+            Installation Guide
+          </p>
+          <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mb-6">
+            How to install SafetyLink on Android
           </h2>
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '20px' }}>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
             {[
-              { step: '01', title: 'Download APK', desc: 'Tap the Download Official APK button above on your Android smartphone.' },
-              { step: '02', title: 'Allow Unknown Apps', desc: 'If prompted by Chrome or your file manager, enable "Allow from this source".' },
+              { step: '01', title: 'Download SafetyLink APK', desc: 'Tap "Download SafetyLink APK" above on your Android smartphone.' },
+              { step: '02', title: 'Allow Unknown Apps', desc: 'If prompted by Chrome or Files, enable "Allow from this source".' },
               { step: '03', title: 'Tap Install', desc: 'Open the downloaded package and tap Install to complete setup.' },
-              { step: '04', title: 'Grant Permissions', desc: 'Grant Location (Always) and Bluetooth to allow emergency beacon monitoring.' },
+              { step: '04', title: 'Grant Permissions', desc: 'Allow Location, Bluetooth, SMS, and Phone permissions for reliable emergency dispatch.' },
             ].map((s) => (
-              <div key={s.step} style={{ background: 'rgba(255,255,255,0.02)', border: '1px solid rgba(255,255,255,0.07)', padding: '24px', borderRadius: '12px' }}>
-                <div style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: '16px', fontWeight: 900, color: '#0ea5e9', marginBottom: '8px' }}>
+              <div
+                key={s.step}
+                className="p-5 rounded-2xl bg-white dark:bg-[#0d1b34] border border-slate-200 dark:border-slate-800"
+              >
+                <div className="font-mono text-sm font-extrabold text-emerald-700 dark:text-emerald-400 mb-2">
                   {s.step}
                 </div>
-                <h4 style={{ fontSize: '15px', fontWeight: 700, marginBottom: '6px' }}>{s.title}</h4>
-                <p style={{ fontSize: '12px', color: '#8892a4', lineHeight: 1.6 }}>{s.desc}</p>
+                <h4 className="font-display text-base font-bold text-slate-900 dark:text-white mb-1">{s.title}</h4>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{s.desc}</p>
               </div>
             ))}
           </div>
 
-          <div style={{ marginTop: '36px', padding: '20px 24px', background: 'rgba(14,165,233,0.06)', border: '1px solid rgba(14,165,233,0.2)', borderRadius: '12px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '16px' }}>
+          <div className="mt-8 p-6 rounded-2xl bg-white dark:bg-[#0d1b34] border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
-              <p style={{ fontSize: '13px', fontWeight: 700, color: '#0ea5e9' }}>Need technical assistance deploying to an enterprise fleet?</p>
-              <p style={{ fontSize: '11px', color: '#8892a4', marginTop: '2px' }}>Our technical team supports MDM deployment, custom APK branding, and secure hardware pairing.</p>
+              <p className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                Need assistance deploying to a security company or estate fleet?
+              </p>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                Our team supports MDM rollout, custom APK branding, and BLE iTag hardware pairing.
+              </p>
             </div>
             <a
               href="https://wa.me/message/YIEA73M7H3P5M1?text=Hi+I+need+help+installing+SafetyLink"
               target="_blank"
               rel="noreferrer"
-              style={{
-                background: '#0ea5e9',
-                color: '#020617',
-                padding: '10px 18px',
-                borderRadius: '6px',
-                fontSize: '11px',
-                fontWeight: 800,
-                textDecoration: 'none',
-                letterSpacing: '.05em',
-              }}
+              className="px-5 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold no-underline text-center shrink-0 transition-colors"
             >
-              CHAT WITH SUPPORT →
+              Chat with Support →
             </a>
           </div>
         </div>

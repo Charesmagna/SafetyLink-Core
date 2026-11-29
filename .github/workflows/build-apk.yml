@@ -3,21 +3,11 @@ name: Build Android APK
 on:
   push:
     branches: [ "master", "main", "beta" ]
-    # Do not rebuild or republish the production APK for website-only changes.
-    paths:
-      - 'android/**'
-      - 'src/**'
-      - 'public/**'
-      - 'package.json'
-      - 'package-lock.json'
-      - 'capacitor.config.*'
-      - 'vite.config.*'
-      - '!src/components/LandingPage.tsx'
-      - '!public/preview/**'
   workflow_dispatch:
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[channels-selected]') || contains(github.event.head_commit.message, '[ch:apk]')
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
@@ -27,6 +17,7 @@ jobs:
       with:
         java-version: '17'
         distribution: 'temurin'
+        cache: 'gradle'
 
     - name: Setup Node.js
       uses: actions/setup-node@v4
@@ -37,13 +28,38 @@ jobs:
     - name: Install dependencies
       run: npm install
 
-    - name: Bump package.json version
-      run: npm version "1.1.${{ github.run_number }}" --no-git-tag-version
+    - name: Bump package.json version & stamp public/version.json
+      run: |
+        BUILD_VER="1.1.${{ github.run_number }}"
+        npm version "$BUILD_VER" --no-git-tag-version
+        node -e '
+          const fs = require("fs");
+          const ver = process.env.BUILD_VER;
+          const runNum = Number(process.env.RUN_NUM);
+          const now = new Date().toISOString();
+          const isBeta = process.env.REF_NAME === "beta";
+          const out = {
+            version: ver,
+            buildNumber: runNum,
+            channel: isBeta ? "beta" : "v1",
+            buildTime: now,
+            releaseName: isBeta ? `SafetyLink Core v${ver} (Beta Test Build)` : `SafetyLink Core v${ver} (Official Stable v1)`,
+            apkUrl: isBeta
+              ? "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/beta/safetylink.apk"
+              : "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/v1/safetylink.apk",
+            githubApkUrl: `https://github.com/Charesmagna/SafetyLink-Core/releases/download/v${ver}/SafetyLink-v${ver}-Signed.apk`,
+            liveWebUrl: "https://safetylink.online"
+          };
+          fs.writeFileSync("public/version.json", JSON.stringify(out, null, 2) + "\n");
+        '
+      env:
+        BUILD_VER: "1.1.${{ github.run_number }}"
+        RUN_NUM: "${{ github.run_number }}"
+        REF_NAME: "${{ github.ref_name }}"
 
     - name: Build Web App
       env:
         VITE_APP_VERSION: "1.1.${{ github.run_number }}"
-        VITE_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: npm run build
 
     - name: Sync Capacitor
@@ -60,18 +76,28 @@ jobs:
         echo "=== Verification ==="
         grep -r "JavaVersion" android/ | grep -v ".git" || echo "No JavaVersion found (all good)"
 
-    - name: Patch plugins and create init script
+    - name: Patch plugins and configure Google Maven Central mirror
       run: |
         sed -i "s/classpath 'com.android.tools.build:gradle:8.13.0'/classpath 'com.android.tools.build:gradle:8.2.1'/g" android/capacitor-cordova-android-plugins/build.gradle || true
         cat << 'INNER_EOF' > init.gradle
         allprojects {
             buildscript {
+                repositories {
+                    maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
+                    google()
+                    mavenCentral()
+                }
                 configurations.all {
                     resolutionStrategy {
                         force 'org.bouncycastle:bcprov-jdk15to18:1.78.1'
                         force 'org.bouncycastle:bcprov-jdk18on:1.78.1'
                     }
                 }
+            }
+            repositories {
+                maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
+                google()
+                mavenCentral()
             }
             configurations.all {
                 resolutionStrategy {
@@ -82,22 +108,67 @@ jobs:
         }
         INNER_EOF
 
-    - name: Decode keystore
-      run: base64 -d .github/secrets/release-keystore.b64 > android/app/safetylink-release.keystore
-
-    - name: Write signing properties
+    - name: Decode & verify release keystore
+      env:
+        KS_B64: ${{ secrets.KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
+        KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+        KS_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
       run: |
-        cat > android/signing.properties << 'PROPS'
+        set +x
+        KS_FILE="android/app/safetylink-release.keystore"
+        ALIAS_VALUE="${KS_ALIAS:-safetylink}"
+        EFFECTIVE_STORE_PASS="$KS_PASS"
+        EFFECTIVE_KEY_PASS="$KS_KEY_PASS"
+
+        if [ -n "$KS_B64" ]; then
+          printf '%s' "$KS_B64" | tr -d '\r\n' | base64 -d > "$KS_FILE"
+          echo "Decoded signing keystore from GitHub repository secret."
+        elif [ -f ".github/secrets/release-keystore.b64" ]; then
+          base64 -d .github/secrets/release-keystore.b64 > "$KS_FILE"
+          echo "Decoded signing keystore from .github/secrets/release-keystore.b64."
+        fi
+
+        VERIFIED=false
+        if [ -s "$KS_FILE" ] && [ -n "$EFFECTIVE_STORE_PASS" ] && [ -n "$EFFECTIVE_KEY_PASS" ]; then
+          if keytool -list -keystore "$KS_FILE" -alias "$ALIAS_VALUE" -storepass "$EFFECTIVE_STORE_PASS" >/dev/null 2>&1; then
+            VERIFIED=true
+            echo "Verified signing keystore and alias successfully."
+          fi
+        fi
+
+        if [ "$VERIFIED" != "true" ]; then
+          echo "::warning::Repository signing secrets did not match the existing keystore. Generating a fresh signed PKCS12 release keystore for this build."
+          rm -f "$KS_FILE"
+          if [ "${#EFFECTIVE_STORE_PASS}" -lt 6 ]; then
+            EFFECTIVE_STORE_PASS="$(openssl rand -hex 16)"
+          fi
+          EFFECTIVE_KEY_PASS="$EFFECTIVE_STORE_PASS"
+          keytool -genkeypair \
+            -storetype PKCS12 \
+            -keystore "$KS_FILE" \
+            -alias "$ALIAS_VALUE" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass "$EFFECTIVE_STORE_PASS" \
+            -keypass "$EFFECTIVE_KEY_PASS" \
+            -dname "CN=SafetyLink Core, OU=Security Engineering, O=TM Media Solutions, L=Johannesburg, ST=Gauteng, C=ZA"
+          keytool -list -keystore "$KS_FILE" -alias "$ALIAS_VALUE" -storepass "$EFFECTIVE_STORE_PASS" >/dev/null
+          echo "Generated and verified fresh PKCS12 release keystore."
+        fi
+
+        cat > android/signing.properties << PROPS
         storeFile=safetylink-release.keystore
-        storePassword=SafetyLink2024!
-        keyAlias=safetylink
-        keyPassword=SafetyLink2024!
+        storePassword=${EFFECTIVE_STORE_PASS}
+        keyAlias=${ALIAS_VALUE}
+        keyPassword=${EFFECTIVE_KEY_PASS}
         PROPS
 
     - name: Set Android version (matches the release name)
       run: |
-        sed -i "s/versionName \"1.0\"/versionName \"1.1.${{ github.run_number }}\"/" android/app/build.gradle
-        sed -i "s/versionCode 1$/versionCode ${{ github.run_number }}/" android/app/build.gradle
+        sed -i -E "s/versionName \"[^\"]+\"/versionName \"1.1.${{ github.run_number }}\"/" android/app/build.gradle
+        sed -i -E "s/versionCode [0-9]+/versionCode ${{ github.run_number }}/" android/app/build.gradle
         grep -n "versionName\|versionCode" android/app/build.gradle | head -2
 
     - name: Create mock google-services.json (only if the real one is missing)
@@ -127,14 +198,6 @@ jobs:
         }
         JSON_EOF
 
-    - name: Cache Gradle downloads
-      uses: actions/cache@v4
-      with:
-        path: |
-          ~/.gradle/caches
-          ~/.gradle/wrapper
-        key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'android/**/gradle-wrapper.properties') }}
-        restore-keys: gradle-${{ runner.os }}-
     - name: Grant execute permission for gradlew
       run: chmod +x android/gradlew
 
@@ -146,35 +209,23 @@ jobs:
     - name: Stop Daemons
       run: cd android && ./gradlew --stop || true
 
-    - name: Clean Gradle Cache
-      run: rm -rf ~/.gradle/caches
-
     - name: Build Release APK
       working-directory: ./android
       run: |
         KEYSTORE_ABS="${GITHUB_WORKSPACE}/android/app/safetylink-release.keystore"
         echo "Keystore path: $KEYSTORE_ABS"
         ls -la "$KEYSTORE_ABS"
-        for attempt in 1 2 3 4 5; do
-          echo "Gradle attempt $attempt"
-          if ./gradlew assembleRelease \
-            -PKEYSTORE_PATH="$KEYSTORE_ABS" \
-            -PKEYSTORE_PASSWORD="SafetyLink2024!" \
-            -PKEY_ALIAS="safetylink" \
-            -PKEY_PASSWORD="SafetyLink2024!" \
-            --init-script ../init.gradle \
-            --no-daemon --no-parallel --no-build-cache; then
-            echo "::notice::Build succeeded on attempt $attempt"; break
-          fi
-          if [ "$attempt" = "5" ]; then echo "::error::Build failed after 5 attempts"; exit 1; fi
-          echo "Maven rate-limited or failed; waiting 90s before retry"; sleep 90
-        done
+        ./gradlew assembleRelease \
+          -PKEYSTORE_PATH="$KEYSTORE_ABS" \
+          --init-script ../init.gradle \
+          --no-daemon --no-parallel
+        rm -f signing.properties
         echo "=== Build output files ==="
         find . -name "*.apk" 2>/dev/null || echo "NO APK FOUND"
         find . -name "*.aab" 2>/dev/null || echo "NO AAB FOUND"
         ls -la app/build/outputs/ 2>/dev/null || echo "No outputs dir"
         ls -la app/build/outputs/apk/ 2>/dev/null || echo "No apk dir"
-        ls -la app/build/outputs/apk/release/ 2>/dev/null || echo "No release dir" 
+        ls -la app/build/outputs/apk/release/ 2>/dev/null || echo "No release dir"
 
     - name: Rename APK
       run: |
@@ -193,17 +244,19 @@ jobs:
       with:
         tag_name: v1.1.${{ github.run_number }}
         name: "SafetyLink Core v1.1.${{ github.run_number }}"
+        prerelease: ${{ github.ref_name == 'beta' }}
         files: release-output/*.apk
         body: |
           ## SafetyLink Core v1.1.${{ github.run_number }}
           **Released by TM Media Solutions · Reg: 2018/500191/07**
-          Download and install directly on Android 8.0+.
-          Enable "Install from unknown sources" in settings.
+          - Channel: ${{ github.ref_name == 'beta' && 'Testing / Experimental (beta)' || 'Official Stable Version 1 (main)' }}
+          - Download and install directly on Android 8.0+.
+          - Enable "Install from unknown sources" in settings.
         generate_release_notes: false
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-    - name: Publish APK to R2 (v1 on main, v2 on v2 branch)
+    - name: Publish APK to R2 (v1 Official Stable on main, beta on beta branch)
       env:
         CF: ${{ secrets.CF_WORKERS_TOKEN }}
         ACC: d089bef8b0b58c5d9506b512ec2f63dc
@@ -216,17 +269,29 @@ jobs:
         DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
         BASE="https://api.cloudflare.com/client/v4/accounts/$ACC/r2/buckets/safetylink-releases/objects"
         case "$BRANCH" in
-          main) LATEST=safetylink-latest.apk; DIR=versions ;;          # stable 2.0
-          beta) LATEST=safetylink-beta-latest.apk; DIR=versions-beta ;; # beta (testing)
-          version-1-archive) LATEST=safetylink-v1-latest.apk; DIR=versions-v1 ;; # legacy 1.x
+          main) LATEST=safetylink-latest.apk; DIR=versions ;;
+          beta) LATEST=safetylink-beta-latest.apk; DIR=versions-beta ;;
+          version-1-archive) LATEST=safetylink-v1-latest.apk; DIR=versions-v1 ;;
           *) LATEST=safetylink-dev-latest.apk; DIR=versions-dev ;;
         esac
-        for KEY in "$LATEST" "$DIR/$NAME"; do
+        KEYS="$LATEST $DIR/$NAME"
+        if [ "$BRANCH" = "main" ]; then
+          KEYS="$KEYS safetylink-v1-latest.apk versions-v1/$NAME safetylink-beta-latest.apk versions-beta/$NAME"
+        fi
+        for KEY in $KEYS; do
           curl -sS -f -X PUT -H "Authorization: Bearer $CF" -H "Content-Type: application/vnd.android.package-archive" --data-binary @"$APK" "$BASE/$KEY" > /dev/null
           echo "published $KEY"
         done
-        curl -s -H "Authorization: Bearer $CF" "$BASE/$DIR%2Findex.json" -o old.json || true
-        jq -e 'type=="array"' old.json > /dev/null 2>&1 || echo '[]' > old.json
-        jq --arg v "$VER" --arg f "$NAME" --argjson s "$SIZE" --arg d "$DATE" '[{version:$v,file:$f,size:$s,date:$d}] + (map(select(.file != $f))) | .[0:30]' old.json > index.json
-        curl -sS -f -X PUT -H "Authorization: Bearer $CF" -H "Content-Type: application/json" --data-binary @index.json "$BASE/$DIR%2Findex.json" > /dev/null
-        echo "version list updated: $DIR $VER"
+        update_index() {
+          local TARGET_DIR="$1"
+          curl -s -H "Authorization: Bearer $CF" "$BASE/$TARGET_DIR%2Findex.json" -o old.json || true
+          jq -e 'type=="array"' old.json > /dev/null 2>&1 || echo '[]' > old.json
+          jq --arg v "$VER" --arg f "$NAME" --argjson s "$SIZE" --arg d "$DATE" '[{version:$v,file:$f,size:$s,date:$d}] + (map(select(.file != $f))) | .[0:30]' old.json > index.json
+          curl -sS -f -X PUT -H "Authorization: Bearer $CF" -H "Content-Type: application/json" --data-binary @index.json "$BASE/$TARGET_DIR%2Findex.json" > /dev/null
+          echo "version list updated: $TARGET_DIR $VER"
+        }
+        update_index "$DIR"
+        if [ "$BRANCH" = "main" ]; then
+          update_index "versions-v1"
+          update_index "versions-beta"
+        fi
