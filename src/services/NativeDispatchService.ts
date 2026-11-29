@@ -70,6 +70,8 @@ export interface SafetyLinkEmergencyPlugin {
     countdownSeconds?: number;
   }): Promise<{ status: string; countdownSeconds: number }>;
   cancel(): Promise<{ status: string }>;
+  triggerDuressDispatch(): Promise<{ status: string }>;
+  saveSecurityPins(options: { safePin: string; duressPin: string }): Promise<{ saved: boolean }>;
   getState(): Promise<{ isCountdownActive: boolean; secondsRemaining: number; lastStatus: string }>;
   getLastResult(): Promise<NativeDispatchResultSnapshot>;
   savePushIdentity(options: { phone: string; profileToken?: string }): Promise<{ saved: boolean }>;
@@ -152,6 +154,30 @@ export class NativeDispatchService {
     } catch (e) {
       console.error('[NativeDispatch] SafetyLinkEmergency.cancel failed:', e);
       throw e;
+    }
+  }
+
+  static async triggerNativeDuressDispatch(): Promise<{ status: string }> {
+    if (!this.isNative) {
+      return { status: 'DURESS_DISPATCHING' };
+    }
+    try {
+      return await SafetyLinkEmergency.triggerDuressDispatch();
+    } catch (e) {
+      console.error('[NativeDispatch] SafetyLinkEmergency.triggerDuressDispatch failed:', e);
+      return { status: 'FAILED' };
+    }
+  }
+
+  static async syncSecurityPinsToNative(safePin: string, duressPin: string): Promise<void> {
+    if (!this.isNative) return;
+    try {
+      await SafetyLinkEmergency.saveSecurityPins({
+        safePin: (safePin || '').trim(),
+        duressPin: (duressPin || '').trim(),
+      });
+    } catch (e) {
+      console.warn('[NativeDispatch] saveSecurityPins note:', e);
     }
   }
 

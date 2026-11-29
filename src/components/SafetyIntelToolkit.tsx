@@ -11,6 +11,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  Crop,
   Download,
   ExternalLink,
   FileSearch,
@@ -22,6 +23,8 @@ import {
   MapPin,
   Network,
   QrCode,
+  RotateCcw,
+  ScanFace,
   Search,
   Shield,
   ShieldAlert,
@@ -66,6 +69,24 @@ const CATEGORIES: { id: ToolCategory; label: string; icon: React.ReactNode }[] =
 
 const TOOLS: ToolDef[] = [
   // 1. Photo & CCTV
+  {
+    id: 'face-reverse-search',
+    category: 'photo',
+    name: 'Reverse Face Search',
+    shortDesc: 'Crop a face from any photo or CCTV frame, check active SafetyLink missing-person alerts, and launch 1-tap multi-engine reverse face search.',
+    mode: 'upload',
+    accept: 'image/jpeg,image/png,image/webp',
+    maxMb: 10,
+    uploadLabel: 'Select face photo or CCTV snapshot (JPG, PNG, WebP — max 10MB)',
+    fields: [
+      {
+        name: 'hint',
+        label: 'Optional Area or Clothing Note',
+        placeholder: 'e.g. Sandton, red jacket, last seen at taxi rank',
+        required: false,
+      },
+    ],
+  },
   {
     id: 'image-location',
     category: 'photo',
@@ -730,6 +751,17 @@ interface FeaturedCard {
 
 const FEATURED_CARDS: FeaturedCard[] = [
   {
+    id: 'reverse-face',
+    toolId: 'face-reverse-search',
+    category: 'photo',
+    title: 'Reverse Face Search',
+    subtitle: 'Crop a face, match SafetyLink alerts, and search Google Lens, Yandex, FaceCheck & PimEyes.',
+    actionHint: 'Upload face photo',
+    gradient: 'from-cyan-500/20 via-emerald-500/10 to-transparent dark:from-cyan-500/25 dark:via-emerald-900/15 dark:to-transparent',
+    iconBg: 'bg-cyan-600 text-white shadow-cyan-600/25',
+    icon: <ScanFace className="w-6 h-6" />,
+  },
+  {
     id: 'locate-photo',
     toolId: 'image-location',
     category: 'photo',
@@ -857,6 +889,11 @@ export const SafetyIntelToolkit: React.FC<SafetyIntelToolkitProps> = ({ activeAp
   const [showRawJson, setShowRawJson] = useState(false);
   const [serviceConfigured, setServiceConfigured] = useState<boolean | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [cropZoom, setCropZoom] = useState<number>(1.35);
+  const [cropOffsetX, setCropOffsetX] = useState<number>(0);
+  const [cropOffsetY, setCropOffsetY] = useState<number>(-8);
+  const [croppedFaceUrl, setCroppedFaceUrl] = useState<string | null>(null);
+  const [croppedFaceBlob, setCroppedFaceBlob] = useState<Blob | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const categoryTools = useMemo(() => TOOLS.filter((t) => t.category === category), [category]);
@@ -942,6 +979,11 @@ export const SafetyIntelToolkit: React.FC<SafetyIntelToolkitProps> = ({ activeAp
     setResult(null);
     setShowRawJson(false);
     setSelectedFile(null);
+    setCroppedFaceUrl(null);
+    setCroppedFaceBlob(null);
+    setCropZoom(1.35);
+    setCropOffsetX(0);
+    setCropOffsetY(-8);
     if (filePreviewUrl) {
       URL.revokeObjectURL(filePreviewUrl);
       setFilePreviewUrl(null);
@@ -963,6 +1005,11 @@ export const SafetyIntelToolkit: React.FC<SafetyIntelToolkitProps> = ({ activeAp
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0] || null;
     setError(null);
+    setCroppedFaceUrl(null);
+    setCroppedFaceBlob(null);
+    setCropZoom(1.35);
+    setCropOffsetX(0);
+    setCropOffsetY(-8);
     if (filePreviewUrl) {
       URL.revokeObjectURL(filePreviewUrl);
       setFilePreviewUrl(null);
@@ -981,6 +1028,74 @@ export const SafetyIntelToolkit: React.FC<SafetyIntelToolkitProps> = ({ activeAp
     if (f.type.startsWith('image/')) {
       setFilePreviewUrl(URL.createObjectURL(f));
     }
+  };
+
+  const generateCroppedFacePng = (imageSrc: string, zoom: number, offsetX: number, offsetY: number): Promise<{ dataUrl: string; blob: Blob }> =>
+    new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const size = 512;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Canvas unavailable'));
+          return;
+        }
+        ctx.fillStyle = '#020617';
+        ctx.fillRect(0, 0, size, size);
+
+        const baseScale = Math.max(size / img.naturalWidth, size / img.naturalHeight);
+        const drawW = img.naturalWidth * baseScale * zoom;
+        const drawH = img.naturalHeight * baseScale * zoom;
+        const dx = (size - drawW) / 2 + (offsetX / 100) * size;
+        const dy = (size - drawH) / 2 + (offsetY / 100) * size;
+
+        ctx.drawImage(img, dx, dy, drawW, drawH);
+        const dataUrl = canvas.toDataURL('image/png');
+        canvas.toBlob(
+          (blob) => {
+            if (!blob) {
+              reject(new Error('Could not export cropped face'));
+              return;
+            }
+            resolve({ dataUrl, blob });
+          },
+          'image/png',
+          0.95
+        );
+      };
+      img.onerror = () => reject(new Error('Unable to load image for face crop'));
+      img.src = imageSrc;
+    });
+
+  const handleCopyCroppedFace = async () => {
+    if (!croppedFaceBlob) return;
+    try {
+      const ClipboardItemCtor = (window as any).ClipboardItem;
+      if (navigator.clipboard?.write && ClipboardItemCtor) {
+        await navigator.clipboard.write([new ClipboardItemCtor({ 'image/png': croppedFaceBlob })]);
+        setCopiedKey('face-crop');
+        setTimeout(() => setCopiedKey(null), 2000);
+        return;
+      }
+    } catch {
+      // Fallback to download if clipboard image write is restricted
+    }
+    handleDownloadCroppedFace();
+  };
+
+  const handleDownloadCroppedFace = () => {
+    if (!croppedFaceUrl) return;
+    const a = document.createElement('a');
+    a.href = croppedFaceUrl;
+    a.download = `safetylink-face-crop-${Date.now()}.png`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setCopiedKey('face-download');
+    setTimeout(() => setCopiedKey(null), 2000);
   };
 
   const handleCopy = (text: string, key: string) => {
@@ -1007,6 +1122,78 @@ export const SafetyIntelToolkit: React.FC<SafetyIntelToolkitProps> = ({ activeAp
         setError(`Please enter ${f.label}.`);
         return;
       }
+    }
+
+    // Dedicated Reverse Face Search pipeline (Smart Face Crop + SafetyLink Alerts + Multi-Engine)
+    if (toolDef.id === 'face-reverse-search' && fileToSend && filePreviewUrl) {
+      setLoading(true);
+      try {
+        const { dataUrl, blob } = await generateCroppedFacePng(filePreviewUrl, cropZoom, cropOffsetX, cropOffsetY);
+        setCroppedFaceUrl(dataUrl);
+        setCroppedFaceBlob(blob);
+
+        let lastErr = 'Unable to run Reverse Face Search right now.';
+        let succeeded = false;
+        for (const base of resolveCandidates()) {
+          try {
+            const res = await fetch(`${base}/api/intel/face-match`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                imageBase64: dataUrl,
+                mimeType: 'image/png',
+                hint: (paramsToSend.hint || '').trim(),
+              }),
+            });
+            const json = await res.json().catch(() => null);
+            if (res.ok && json?.ok) {
+              setResult({
+                tool: 'face-reverse-search',
+                data: json.data,
+                coordinates: null,
+                fetchedAt: json.fetchedAt || Date.now(),
+              });
+              succeeded = true;
+              break;
+            }
+            if (res.status === 404 || res.status === 405 || res.status >= 500) {
+              if (json?.error) lastErr = json.error;
+              continue;
+            }
+            lastErr = json?.error || `Request returned HTTP ${res.status}`;
+            break;
+          } catch (err: any) {
+            lastErr = err?.message || lastErr;
+          }
+        }
+        if (!succeeded) {
+          // Even if offline, still deliver the cropped face + 1-tap multi-engine links cleanly!
+          setResult({
+            tool: 'face-reverse-search',
+            data: {
+              summary: 'Face cropped locally. Use Copy Cropped Face or Download Crop to search immediately on any reverse face engine below.',
+              visualCues: [],
+              searchKeywords: [],
+              safetyLinkMatches: [],
+              engines: [
+                { id: 'google-lens', name: 'Google Lens', desc: 'Best all-round reverse image & visual match', url: 'https://lens.google.com/' },
+                { id: 'yandex-images', name: 'Yandex Images', desc: 'Strong facial & clothing visual match', url: 'https://yandex.com/images/' },
+                { id: 'facecheck-id', name: 'FaceCheck.ID', desc: 'Dedicated reverse face search engine', url: 'https://facecheck.id/' },
+                { id: 'pimeyes', name: 'PimEyes', desc: 'Public web face index lookup', url: 'https://pimeyes.com/en' },
+                { id: 'bing-visual', name: 'Bing Visual Search', desc: 'Alternative reverse photo lookup', url: 'https://www.bing.com/visualsearch' },
+              ],
+            },
+            coordinates: null,
+            fetchedAt: Date.now(),
+          });
+          if (lastErr) console.warn('[SafetyCheck:face-match]', lastErr);
+        }
+      } catch (err: any) {
+        setError(err?.message || 'Could not crop this photo.');
+      } finally {
+        setLoading(false);
+      }
+      return;
     }
 
     setLoading(true);
@@ -1109,6 +1296,151 @@ export const SafetyIntelToolkit: React.FC<SafetyIntelToolkitProps> = ({ activeAp
     const mapLink = gpsCoords
       ? `https://www.google.com/maps?q=${encodeURIComponent(`${gpsCoords.lat},${gpsCoords.lng}`)}`
       : null;
+
+    // 1b. Reverse Face Search structured results (Cropped Face + 1-Tap Engines + SafetyLink Alerts Match)
+    if (tool === 'face-reverse-search' && data && typeof data === 'object') {
+      const cues: string[] = Array.isArray(data.visualCues) ? data.visualCues : [];
+      const matches: any[] = Array.isArray(data.safetyLinkMatches) ? data.safetyLinkMatches : [];
+      const engines: any[] = Array.isArray(data.engines) ? data.engines : [];
+
+      return (
+        <div className="space-y-5">
+          {/* Cropped Face Action Bar */}
+          {croppedFaceUrl && (
+            <div className="p-4 rounded-2xl border border-cyan-500/30 bg-cyan-500/5 flex flex-col sm:flex-row items-center gap-4">
+              <img
+                src={croppedFaceUrl}
+                alt="Cropped face ready for reverse search"
+                className="w-24 h-24 rounded-2xl object-cover border-2 border-cyan-400/50 shadow-lg shrink-0"
+              />
+              <div className="flex-1 text-center sm:text-left space-y-2 min-w-0">
+                <div className="text-sm font-bold text-slate-900 dark:text-white">
+                  Cropped Face Ready
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {data.summary || 'Tap Copy or Download, then launch any reverse face engine below and paste/upload your cropped face.'}
+                </p>
+                <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleCopyCroppedFace}
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    {copiedKey === 'face-crop' ? 'Face Copied to Clipboard!' : 'Copy Cropped Face'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadCroppedFace}
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {copiedKey === 'face-download' ? 'Saved PNG' : 'Download Crop'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 1-Tap Multi-Engine Reverse Face Search */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                1-Tap Reverse Face Search Engines
+              </h4>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                Copies face automatically when launched
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {engines.map((eng: any) => (
+                <a
+                  key={eng.id}
+                  href={eng.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    handleCopyCroppedFace();
+                  }}
+                  className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-[#071124] hover:border-cyan-500/60 transition-all flex items-center justify-between gap-3 group"
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold text-slate-900 dark:text-white group-hover:text-cyan-500 transition-colors">
+                      {eng.name}
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2 mt-0.5">
+                      {eng.desc}
+                    </p>
+                  </div>
+                  <ExternalLink className="w-4 h-4 text-slate-400 group-hover:text-cyan-500 shrink-0" />
+                </a>
+              ))}
+            </div>
+          </div>
+
+          {/* Objective Visual Cues */}
+          {cues.length > 0 && (
+            <div className="space-y-2">
+              <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Visual Description Cues (For Responders &amp; Family)
+              </h4>
+              <div className="flex flex-wrap gap-1.5">
+                {cues.map((cue, idx) => (
+                  <span
+                    key={idx}
+                    className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-200"
+                  >
+                    {cue}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* SafetyLink Active Alerts Match */}
+          <div className="space-y-2.5">
+            <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              SafetyLink Missing-Person &amp; Community Alerts ({matches.length})
+            </h4>
+            {matches.length === 0 ? (
+              <div className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/40 text-xs text-slate-500 dark:text-slate-400">
+                No active SafetyLink community or missing-person alerts matched these visual cues yet. Try the 1-tap reverse search engines above to scan the open web.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {matches.map((m: any) => (
+                  <div
+                    key={m.id}
+                    className="p-3.5 rounded-2xl border border-amber-400/35 bg-amber-50/60 dark:bg-amber-950/20 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-bold text-slate-900 dark:text-white">{m.title}</span>
+                      <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 font-bold">
+                        {m.category}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">{m.description}</p>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 pt-1">
+                      <span>Area: {m.areaName}</span>
+                      {m.lat !== 0 && m.lng !== 0 && (
+                        <a
+                          href={`https://www.google.com/maps?q=${encodeURIComponent(`${m.lat},${m.lng}`)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-emerald-600 dark:text-emerald-400 font-semibold hover:underline inline-flex items-center gap-1"
+                        >
+                          <MapPin className="w-3 h-3" /> Open Map
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
 
     // 2. AI Image Detection score card
     if (tool === 'ai-image-detection' && data && typeof data === 'object' && 'aiScore' in data) {
@@ -1794,7 +2126,9 @@ export const SafetyIntelToolkit: React.FC<SafetyIntelToolkitProps> = ({ activeAp
           >
             <div className="flex items-start gap-4">
               <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white shadow-lg shadow-emerald-600/20 flex items-center justify-center shrink-0">
-                {activeTool.id === 'qr-code-decoder' ? (
+                {activeTool.id === 'face-reverse-search' ? (
+                  <ScanFace className="w-6 h-6" />
+                ) : activeTool.id === 'qr-code-decoder' ? (
                   <QrCode className="w-6 h-6" />
                 ) : activeTool.id === 'url-unshortener' ? (
                   <Link2 className="w-6 h-6" />
@@ -1822,38 +2156,131 @@ export const SafetyIntelToolkit: React.FC<SafetyIntelToolkitProps> = ({ activeAp
             </div>
 
             {activeTool.mode === 'upload' && (
-              <label className="block cursor-pointer">
-                <div className="min-h-[168px] p-6 rounded-2xl border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-emerald-500 dark:hover:border-emerald-500 bg-slate-50 dark:bg-[#071124] transition-colors flex flex-col items-center justify-center text-center gap-3">
-                  {filePreviewUrl ? (
-                    <img
-                      src={filePreviewUrl}
-                      alt="Selected upload preview"
-                      className="w-28 h-28 rounded-2xl object-cover border border-slate-300 dark:border-slate-700 shadow-md"
-                    />
-                  ) : (
-                    <div className="w-14 h-14 rounded-2xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
-                      <Upload className="w-7 h-7" />
-                    </div>
-                  )}
-                  <div className="space-y-1">
-                    <div className="text-sm font-bold text-slate-900 dark:text-white">
-                      {selectedFile ? selectedFile.name : 'Tap to choose a photo or file'}
-                    </div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400">
-                      {selectedFile
-                        ? `${(selectedFile.size / 1024).toFixed(1)} KB · Tap here to change`
-                        : activeTool.uploadLabel || `Max ${activeTool.maxMb || 10}MB`}
+              <div className="space-y-4">
+                <label className="block cursor-pointer">
+                  <div className="min-h-[156px] p-5 rounded-2xl border-2 border-dashed border-slate-300 dark:border-slate-700 hover:border-emerald-500 dark:hover:border-emerald-500 bg-slate-50 dark:bg-[#071124] transition-colors flex flex-col items-center justify-center text-center gap-3">
+                    {filePreviewUrl && activeTool.id !== 'face-reverse-search' ? (
+                      <img
+                        src={filePreviewUrl}
+                        alt="Selected upload preview"
+                        className="w-28 h-28 rounded-2xl object-cover border border-slate-300 dark:border-slate-700 shadow-md"
+                      />
+                    ) : (
+                      <div className="w-14 h-14 rounded-2xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+                        {activeTool.id === 'face-reverse-search' ? <ScanFace className="w-7 h-7" /> : <Upload className="w-7 h-7" />}
+                      </div>
+                    )}
+                    <div className="space-y-1">
+                      <div className="text-sm font-bold text-slate-900 dark:text-white">
+                        {selectedFile ? selectedFile.name : activeTool.id === 'face-reverse-search' ? 'Tap to choose a face photo or CCTV snapshot' : 'Tap to choose a photo or file'}
+                      </div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400">
+                        {selectedFile
+                          ? `${(selectedFile.size / 1024).toFixed(1)} KB · Tap here to pick another photo`
+                          : activeTool.uploadLabel || `Max ${activeTool.maxMb || 10}MB`}
+                      </div>
                     </div>
                   </div>
-                </div>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept={activeTool.accept}
-                  onChange={handleFileChange}
-                  className="hidden"
-                />
-              </label>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept={activeTool.accept}
+                    onChange={handleFileChange}
+                    className="hidden"
+                  />
+                </label>
+
+                {/* Interactive Smart Face Cropper when Reverse Face Search has a loaded photo */}
+                {activeTool.id === 'face-reverse-search' && filePreviewUrl && (
+                  <div className="p-4 rounded-2xl border border-cyan-500/35 bg-slate-950/90 text-white space-y-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-bold text-cyan-300">
+                        <Crop className="w-4 h-4" />
+                        Smart Face Crop Frame
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCropZoom(1.35);
+                          setCropOffsetX(0);
+                          setCropOffsetY(-8);
+                        }}
+                        className="text-[11px] font-semibold text-slate-400 hover:text-white inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" /> Center Face
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row items-center gap-5">
+                      {/* Live Square Crop Preview */}
+                      <div className="relative w-52 h-52 rounded-2xl overflow-hidden border-2 border-cyan-400/70 bg-slate-900 shadow-[0_0_24px_rgba(6,182,212,0.2)] shrink-0">
+                        <img
+                          src={filePreviewUrl}
+                          alt="Face crop focus preview"
+                          className="w-full h-full object-cover select-none pointer-events-none"
+                          style={{
+                            transform: `translate(${cropOffsetX}%, ${cropOffsetY}%) scale(${cropZoom})`,
+                            transformOrigin: 'center center',
+                          }}
+                        />
+                        {/* Subtle oval face alignment guide */}
+                        <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+                          <div className="w-28 h-36 rounded-full border border-dashed border-cyan-300/60" />
+                        </div>
+                      </div>
+
+                      {/* Precision Sliders */}
+                      <div className="w-full flex-1 space-y-3 text-left">
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px] font-mono text-slate-300">
+                            <span>Zoom</span>
+                            <span>{cropZoom.toFixed(2)}x</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={1}
+                            max={3}
+                            step={0.05}
+                            value={cropZoom}
+                            onChange={(e) => setCropZoom(Number(e.target.value))}
+                            className="w-full accent-cyan-400 cursor-pointer"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px] font-mono text-slate-300">
+                            <span>Horizontal Position</span>
+                            <span>{cropOffsetX > 0 ? `+${cropOffsetX}%` : `${cropOffsetX}%`}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-45}
+                            max={45}
+                            step={1}
+                            value={cropOffsetX}
+                            onChange={(e) => setCropOffsetX(Number(e.target.value))}
+                            className="w-full accent-cyan-400 cursor-pointer"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px] font-mono text-slate-300">
+                            <span>Vertical Position</span>
+                            <span>{cropOffsetY > 0 ? `+${cropOffsetY}%` : `${cropOffsetY}%`}</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={-45}
+                            max={45}
+                            step={1}
+                            value={cropOffsetY}
+                            onChange={(e) => setCropOffsetY(Number(e.target.value))}
+                            className="w-full accent-cyan-400 cursor-pointer"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
 
             {activeTool.fields.map((field) => (

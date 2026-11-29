@@ -2844,6 +2844,180 @@ Rules:
     }
   });
 
+  app.post("/api/intel/face-match", intelLimiter, async (req, res) => {
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const rawBase64 = String(body.imageBase64 || "").trim();
+      const mimeType = String(body.mimeType || "image/png").trim() || "image/png";
+      const extraHint = String(body.hint || "").trim().slice(0, 200);
+
+      if (!rawBase64 || rawBase64.length < 64) {
+        return res.status(400).json({ ok: false, error: "Please upload and crop a face photo first." });
+      }
+      if (rawBase64.length > 15_000_000) {
+        return res.status(413).json({ ok: false, error: "Cropped face image is too large (max 10MB)." });
+      }
+
+      const cleanBase64 = rawBase64.includes(",") ? rawBase64.split(",")[1] : rawBase64;
+      let summary = "Face crop prepared and ready for multi-engine reverse search.";
+      let visualCues: string[] = [];
+      let searchKeywords: string[] = [];
+
+      // Objective visual descriptor analysis via Gemini multimodal (strictly non-identifying reunification cues)
+      try {
+        const genAI = initGemini();
+        const prompt =
+          "You are a lawful SafetyLink family reunification and missing-person visual triage assistant. " +
+          "Do NOT attempt to guess a real person's private name or identity. " +
+          "Instead, describe ONLY objective visible cues from this cropped photo that help match community missing-person alerts or responder descriptions: " +
+          "visible clothing colors/items, accessories (glasses, hat, jewelry, scarf), hair style/color, approximate background/setting (indoors, street, mall, vehicle), and lighting quality. " +
+          "Return strict JSON only with keys: summary (1-2 concise sentences), visualCues (array of 3-6 short objective strings), searchKeywords (array of 4-8 single lowercase keywords useful for matching missing-person descriptions).";
+
+        const aiRes = await genAI.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: [
+            {
+              role: "user",
+              parts: [
+                { text: prompt },
+                { inlineData: { data: cleanBase64, mimeType } },
+              ],
+            },
+          ],
+          config: { responseMimeType: "application/json" },
+        });
+
+        const rawText = (aiRes.text || "").trim();
+        if (rawText) {
+          const parsed = JSON.parse(rawText);
+          if (typeof parsed.summary === "string" && parsed.summary.trim()) {
+            summary = parsed.summary.trim();
+          }
+          if (Array.isArray(parsed.visualCues)) {
+            visualCues = parsed.visualCues.map((c: unknown) => String(c || "").trim()).filter(Boolean).slice(0, 8);
+          }
+          if (Array.isArray(parsed.searchKeywords)) {
+            searchKeywords = parsed.searchKeywords
+              .map((k: unknown) => String(k || "").trim().toLowerCase())
+              .filter((k: string) => k.length >= 3)
+              .slice(0, 12);
+          }
+        }
+      } catch {
+        // Gracefully continue to local SafetyLink alert scan + reverse search engines
+      }
+
+      if (extraHint) {
+        const hintWords = extraHint
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter((w) => w.length >= 3);
+        searchKeywords = Array.from(new Set([...hintWords, ...searchKeywords])).slice(0, 15);
+      }
+
+      // Cross-match against active SafetyLink community safety & missing-person alerts
+      const safetyLinkMatches: Array<{
+        id: string;
+        title: string;
+        description: string;
+        category: string;
+        severity: string;
+        areaName: string;
+        lat: number;
+        lng: number;
+        createdAt: number;
+        matchedTerms: string[];
+      }> = [];
+
+      try {
+        const dbRes = await db.execute(
+          `SELECT id, title, description, category, severity, area_name, lat, lng, created_at
+           FROM community_safety_reports
+           WHERE status = 'ACTIVE'
+           ORDER BY created_at DESC
+           LIMIT 60`
+        );
+        const rows = Array.isArray(dbRes?.rows) ? dbRes.rows : [];
+        const priorityTerms = ["missing", "person", "child", "lost", "found", "reunite", "sighting", "suspect", "alert"];
+
+        for (const row of rows) {
+          const title = String(row.title || "");
+          const description = String(row.description || "");
+          const category = String(row.category || "ALERT");
+          const areaName = String(row.area_name || "Local Area");
+          const haystack = `${title} ${description} ${category} ${areaName}`.toLowerCase();
+
+          const matchedTerms = searchKeywords.filter((kw) => haystack.includes(kw));
+          const isPersonAlert = priorityTerms.some((pt) => haystack.includes(pt));
+
+          if (matchedTerms.length > 0 || (isPersonAlert && extraHint.length === 0)) {
+            safetyLinkMatches.push({
+              id: String(row.id || ""),
+              title,
+              description,
+              category,
+              severity: String(row.severity || "MEDIUM"),
+              areaName,
+              lat: Number(row.lat) || 0,
+              lng: Number(row.lng) || 0,
+              createdAt: Number(row.created_at) || Date.now(),
+              matchedTerms: matchedTerms.length > 0 ? matchedTerms : ["active person alert"],
+            });
+          }
+        }
+        safetyLinkMatches.sort((a, b) => b.matchedTerms.length - a.matchedTerms.length || b.createdAt - a.createdAt);
+      } catch {
+        // Non-fatal if DB has no reports yet
+      }
+
+      res.json({
+        ok: true,
+        tool: "face-reverse-search",
+        data: {
+          summary,
+          visualCues,
+          searchKeywords,
+          safetyLinkMatches: safetyLinkMatches.slice(0, 8),
+          engines: [
+            {
+              id: "google-lens",
+              name: "Google Lens",
+              desc: "Best all-round reverse image & visual match across the web",
+              url: "https://lens.google.com/",
+            },
+            {
+              id: "yandex-images",
+              name: "Yandex Images",
+              desc: "Strong facial & clothing visual similarity search across social sites",
+              url: "https://yandex.com/images/",
+            },
+            {
+              id: "facecheck-id",
+              name: "FaceCheck.ID",
+              desc: "Dedicated reverse face search engine for public profiles & news",
+              url: "https://facecheck.id/",
+            },
+            {
+              id: "pimeyes",
+              name: "PimEyes",
+              desc: "Deep public web face index for open-web photo matches",
+              url: "https://pimeyes.com/en",
+            },
+            {
+              id: "bing-visual",
+              name: "Bing Visual Search",
+              desc: "Alternative reverse photo engine for news & public pages",
+              url: "https://www.bing.com/visualsearch",
+            },
+          ],
+        },
+        fetchedAt: Date.now(),
+      });
+    } catch {
+      res.status(500).json({ ok: false, error: "Reverse face search failed. Please try again." });
+    }
+  });
+
   // 2. Audio Transcription (gemini-3.5-transcribe) — accessibility & voice notes
   app.post("/api/gemini/transcribe", async (req, res) => {
     try {

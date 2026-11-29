@@ -187,6 +187,7 @@ public class SafetyLinkBridgePlugin extends Plugin {
         try {
             Intent intent = new Intent(getContext(), PanicService.class);
             intent.setAction(PanicService.ACTION_CANCEL_PANIC);
+            intent.putExtra("pinVerified", true);
             getContext().startService(intent);
 
             JSObject ret = new JSObject();
@@ -195,6 +196,44 @@ public class SafetyLinkBridgePlugin extends Plugin {
         } catch (Exception e) {
             Log.e(TAG, "Failed to cancel PanicService: " + e.getMessage(), e);
             call.reject("Failed to cancel PanicService: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void triggerDuressDispatch(PluginCall call) {
+        try {
+            Intent intent = new Intent(getContext(), PanicService.class);
+            intent.setAction(PanicService.ACTION_DURESS_DISPATCH);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                getContext().startForegroundService(intent);
+            } else {
+                getContext().startService(intent);
+            }
+            JSObject ret = new JSObject();
+            ret.put("status", "DURESS_DISPATCHING");
+            call.resolve(ret);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to trigger duress dispatch: " + e.getMessage(), e);
+            call.reject("Failed to trigger duress dispatch: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void saveSecurityPins(PluginCall call) {
+        try {
+            String safePin = call.getString("safePin", "");
+            String duressPin = call.getString("duressPin", "");
+            android.content.SharedPreferences prefs = getContext().getSharedPreferences("safetylink_prefs", Context.MODE_PRIVATE);
+            prefs.edit()
+                    .putString("sl_safe_pin", safePin != null ? safePin.trim() : "")
+                    .putString("sl_duress_pin", duressPin != null ? duressPin.trim() : "")
+                    .apply();
+            JSObject ret = new JSObject();
+            ret.put("saved", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to save security PINs: " + e.getMessage(), e);
+            call.reject("Failed to save security PINs: " + e.getMessage());
         }
     }
 

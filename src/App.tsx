@@ -63,6 +63,14 @@ const OpenPlatformHub = lazy(() => import('./components/OpenPlatformHub').then(m
 const ClientDatabaseModule = lazy(() => import('./components/ClientDatabaseModule').then(m => ({ default: m.ClientDatabaseModule })));
 const LiveCameraFeed = lazy(() => import('./components/LiveCameraFeed').then(m => ({ default: m.LiveCameraFeed })));
 const SafetyFeed = lazy(() => import('./components/SafetyFeed').then(m => ({ default: m.SafetyFeed })));
+const SafetyIntelToolkit = lazy(() => import('./components/SafetyIntelToolkit').then(m => ({ default: m.SafetyIntelToolkit })));
+const SecurityPinHub = lazy(() => import('./components/SecurityPinHub').then(m => ({ default: m.SecurityPinHub })));
+import qmSafetyFeedImg from './assets/images/qm_safety_feed_1795940424429.jpg';
+import qmProfileImg from './assets/images/qm_profile_1795940424647.jpg';
+import qmContactsImg from './assets/images/qm_contacts_1795940425332.jpg';
+import qmDevicesImg from './assets/images/qm_devices_1795940427506.jpg';
+import qmSafetyCheckImg from './assets/images/qm_safety_check_1795940429811.jpg';
+import qmSecurityPinImg from './assets/images/qm_security_pin_1795940429178.jpg';
 import { getR2StreamUrl } from './utils/r2Assets';
 import {
   findNearestDangerZone,
@@ -75,6 +83,8 @@ import { getLocalSapsHotspotsNear } from './utils/crimeHotspots';
 import { PrivacyNoticeModal } from './components/PrivacyNoticeModal';
 import { IncomingEmergencyRingModal } from './components/IncomingEmergencyRingModal';
 import { SLShieldLogo } from './components/SLShieldLogo';
+import { NativeDispatchService } from './services/NativeDispatchService';
+import { Camera as CameraIcon, Map as MapIcon, Settings as SettingsIcon } from 'lucide-react';
 
 const slide1 = getR2StreamUrl('Random platform background.png');
 const slide2 = getR2StreamUrl('Emergency_Response_Platform_Architecture_Overview.png');
@@ -86,7 +96,7 @@ const newLogo1 = getR2StreamUrl('IMG_20260914_223547.png');
 const klevaLogo = '/media/kleva_logo/IMG_20260703_235254.svg';
 const polishLogo = getR2StreamUrl('limx dynamics.jpg');
 
-type TabId = 'home' | 'deck' | 'safety' | 'cameras' | 'vault' | 'contacts' | 'ble' | 'map' | 'settings' | 'subsystems' | 'profile' | 'workspace' | 'intelligence' | 'store' | 'integrations' | 'clients' | 'media';
+type TabId = 'home' | 'deck' | 'safety' | 'safetycheck' | 'security' | 'cameras' | 'vault' | 'contacts' | 'ble' | 'map' | 'settings' | 'subsystems' | 'profile' | 'workspace' | 'intelligence' | 'store' | 'integrations' | 'clients' | 'media';
 
 const TrialLockOverlay = () => {
   const { logout } = useAppStore();
@@ -314,6 +324,20 @@ const App: React.FC = () => {
     if (status === 'DISPATCHING') {
       useAppStore.setState({ panicCountdown: null, activeSOSState: 'ESCALATING' });
       store.addAuditLog('DISPATCH', 'SEVERE', 'Native EmergencyService Executing', `Source: ${info.source || 'NATIVE_PANIC_SERVICE'}`);
+      return;
+    }
+
+    if (status === 'DURESS_SILENT') {
+      useAppStore.setState({
+        panicCountdown: null,
+        activeSOSState: 'IDLE',
+      });
+      store.addAuditLog(
+        'SECURITY',
+        'SEVERE',
+        'Native Covert Duress Dispatched',
+        'Screen cleared silently while native EmergencyService executes covert dispatch.'
+      );
       return;
     }
 
@@ -860,6 +884,12 @@ const App: React.FC = () => {
     }
   }, [currentUser?.id, currentUser?.phone]);
 
+  // Keep native Android lock-screen PanicCountdownActivity synced with Safe PIN & Duress PIN
+  useEffect(() => {
+    const state = useAppStore.getState();
+    NativeDispatchService.syncSecurityPinsToNative(state.userPin || '', state.duressPin || '').catch(() => {});
+  }, [currentUser?.id]);
+
 
 
 
@@ -1289,8 +1319,8 @@ const App: React.FC = () => {
                   </div>
                 )}
 
-                <div className="w-full sl-glass-card rounded-2xl px-3.5 py-2.5 flex items-center gap-3">
-                  <span className="text-lg shrink-0">🛡️</span>
+                <div className="w-full bg-white/[0.04] dark:bg-slate-950/35 backdrop-blur-md border border-slate-200/60 dark:border-white/10 rounded-2xl px-3.5 py-2.5 flex items-center gap-3">
+                  <SLShieldLogo className="w-7 h-7 shrink-0" />
                   <div className="text-left min-w-0 flex-1">
                     <p className="text-xs font-bold text-slate-900 dark:text-slate-100 leading-snug truncate">
                       {t('home.reassurance_title')}, {currentUser.fullName?.split(' ')[0]}
@@ -1300,31 +1330,45 @@ const App: React.FC = () => {
                   </div>
                 </div>
                 
-                {/* SINGLE-LINE SWIPEABLE FROSTED GLASS QUICK ACTION MENU */}
-                <div className="w-full pt-1" data-testid="home-quick-shortcuts">
-                  <div className="flex items-center justify-between px-1 mb-1">
-                    <span className="text-[10px] font-semibold text-slate-600 dark:text-slate-400">Quick Menu</span>
-                    <span className="text-[10px] text-slate-500 dark:text-slate-400">Swipe ⇄</span>
+                {/* TRANSPARENT MINIMALIST SINGLE-LINE QUICK ACTION MENU */}
+                <div className="w-full pt-1.5" data-testid="home-quick-shortcuts">
+                  <div className="flex items-center justify-between px-1 mb-1.5">
+                    <span className="text-[10px] font-semibold tracking-wide uppercase text-slate-600 dark:text-slate-400">Quick Menu</span>
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400">Swipe</span>
                   </div>
-                  <div className="flex flex-nowrap items-stretch gap-2 overflow-x-auto snap-x snap-mandatory pb-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  <div className="flex flex-nowrap items-start gap-2.5 overflow-x-auto snap-x snap-mandatory pb-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                     {[
-                      { id: 'safety', icon: '📰', label: 'Safety Feed' },
-                      { id: 'profile', icon: '👤', label: 'Profile' },
-                      { id: 'ble', icon: '📡', label: 'Devices' },
-                      { id: 'cameras', icon: '📹', label: 'Cameras' },
-                      { id: 'vault', icon: '🔐', label: 'Passwords' },
-                      { id: 'contacts', icon: '👥', label: 'Contacts' },
-                      { id: 'map', icon: '🗺️', label: 'Live Map' },
-                      { id: 'settings', icon: '⚙️', label: 'Settings' },
+                      { id: 'safety', img: qmSafetyFeedImg, label: 'Safety Feed', rim: 'ring-amber-400/35' },
+                      { id: 'profile', img: qmProfileImg, label: 'Profile', rim: 'ring-sky-400/35' },
+                      { id: 'contacts', img: qmContactsImg, label: 'Contacts', rim: 'ring-rose-400/35' },
+                      { id: 'ble', img: qmDevicesImg, label: 'Devices', rim: 'ring-emerald-400/35' },
+                      { id: 'safetycheck', img: qmSafetyCheckImg, label: 'SafetyCheck', rim: 'ring-cyan-400/40' },
+                      { id: 'security', img: qmSecurityPinImg, label: 'Security & PIN', rim: 'ring-violet-400/40' },
+                      { id: 'cameras', icon: <CameraIcon className="w-5 h-5 text-cyan-300" />, label: 'Cameras', rim: 'ring-cyan-400/30' },
+                      { id: 'map', icon: <MapIcon className="w-5 h-5 text-emerald-300" />, label: 'Live Map', rim: 'ring-emerald-400/30' },
+                      { id: 'settings', icon: <SettingsIcon className="w-5 h-5 text-slate-300" />, label: 'Settings', rim: 'ring-slate-400/30' },
                     ].map((item) => (
                       <button
                         key={item.id}
                         type="button"
-                        onClick={() => setActiveTab(item.id as any)}
-                        className="snap-start shrink-0 min-w-[82px] min-h-[54px] sl-glass-card rounded-xl px-3 py-2 flex flex-col items-center justify-center gap-1 active:scale-95 transition-all"
+                        data-testid={`quick-menu-${item.id}`}
+                        onClick={() => setActiveTab(item.id as TabId)}
+                        className="snap-start shrink-0 w-[74px] min-h-[72px] bg-transparent hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.05] rounded-2xl px-1 py-1.5 flex flex-col items-center justify-start gap-1.5 active:scale-95 transition-all cursor-pointer group"
                       >
-                        <span className="text-base leading-none">{item.icon}</span>
-                        <span className="text-[10px] font-semibold text-slate-800 dark:text-slate-100 whitespace-nowrap leading-tight">
+                        <div
+                          className={`w-12 h-12 rounded-2xl overflow-hidden flex items-center justify-center ring-1 ${item.rim} bg-gradient-to-br from-slate-900/90 via-slate-950/95 to-black/95 shadow-[0_6px_18px_rgba(0,0,0,0.35)] group-hover:scale-105 transition-transform`}
+                        >
+                          {'img' in item && item.img ? (
+                            <img
+                              src={item.img}
+                              alt={item.label}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            item.icon
+                          )}
+                        </div>
+                        <span className="text-[10.5px] font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap leading-tight tracking-tight">
                           {item.label}
                         </span>
                       </button>
@@ -1340,6 +1384,26 @@ const App: React.FC = () => {
               <Suspense fallback={<div className="text-center text-slate-500 text-xs py-8">Loading Local Safety Feed...</div>}>
                 <SafetyFeed onOpenMap={() => setActiveTab('map')} />
               </Suspense>
+            </ErrorBoundary>
+          )}
+
+          {activeTab === 'safetycheck' && (
+            <ErrorBoundary tabName="SafetyCheck">
+              <div className="animate-fadeIn pb-8">
+                <Suspense fallback={<div className="text-center text-slate-500 text-xs py-8">Loading SafetyCheck...</div>}>
+                  <SafetyIntelToolkit />
+                </Suspense>
+              </div>
+            </ErrorBoundary>
+          )}
+
+          {activeTab === 'security' && (
+            <ErrorBoundary tabName="Security & PIN">
+              <div className="animate-fadeIn pb-8">
+                <Suspense fallback={<div className="text-center text-slate-500 text-xs py-8">Loading Security &amp; PIN...</div>}>
+                  <SecurityPinHub onOpenVault={() => setActiveTab('vault')} />
+                </Suspense>
+              </div>
             </ErrorBoundary>
           )}
 
@@ -1659,6 +1723,36 @@ const App: React.FC = () => {
                   </button>
 
                   <button
+                    onClick={() => { setActiveTab('safetycheck'); setIsDrawerOpen(false); }}
+                    className={`w-full flex items-center gap-3 p-2.5 rounded-xl transition-all border ${
+                      activeTab === 'safetycheck'
+                        ? 'bg-cyan-500/10 border-cyan-500/20 text-cyan-400 font-bold'
+                        : 'bg-transparent border-transparent text-slate-400 hover:bg-slate-900/40 hover:text-slate-200'
+                    }`}
+                  >
+                    <img src={qmSafetyCheckImg} alt="SafetyCheck" className="w-5 h-5 rounded-md object-cover shrink-0" />
+                    <div className="text-left">
+                      <p className="text-xs font-extrabold uppercase font-display leading-none">SafetyCheck</p>
+                      <p className="text-[7.5px] font-mono text-slate-500 mt-0.5">Reverse face, photo &amp; link lookup</p>
+                    </div>
+                  </button>
+
+                  <button
+                    onClick={() => { setActiveTab('security'); setIsDrawerOpen(false); }}
+                    className={`w-full flex items-center gap-3 p-2.5 rounded-xl transition-all border ${
+                      activeTab === 'security'
+                        ? 'bg-violet-500/10 border-violet-500/20 text-violet-400 font-bold'
+                        : 'bg-transparent border-transparent text-slate-400 hover:bg-slate-900/40 hover:text-slate-200'
+                    }`}
+                  >
+                    <img src={qmSecurityPinImg} alt="Security & PIN" className="w-5 h-5 rounded-md object-cover shrink-0" />
+                    <div className="text-left">
+                      <p className="text-xs font-extrabold uppercase font-display leading-none">Security &amp; PIN</p>
+                      <p className="text-[7.5px] font-mono text-slate-500 mt-0.5">Safe PIN, Duress PIN &amp; Biometrics</p>
+                    </div>
+                  </button>
+
+                  <button
                     onClick={() => { setActiveTab('vault'); setIsDrawerOpen(false); }}
                     className={`w-full flex items-center gap-3 p-2.5 rounded-xl transition-all border ${
                       activeTab === 'vault'
@@ -1668,8 +1762,8 @@ const App: React.FC = () => {
                   >
                     <span className="text-sm shrink-0">🔐</span>
                     <div className="text-left">
-                      <p className="text-xs font-extrabold uppercase font-display leading-none">Password Manager</p>
-                      <p className="text-[7.5px] font-mono text-slate-500 mt-0.5">AES-256 encrypted logins &amp; PINs</p>
+                      <p className="text-xs font-extrabold uppercase font-display leading-none">Password Vault</p>
+                      <p className="text-[7.5px] font-mono text-slate-500 mt-0.5">AES-256 encrypted logins</p>
                     </div>
                   </button>
 

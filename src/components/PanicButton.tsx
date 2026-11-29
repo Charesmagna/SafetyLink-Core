@@ -1,16 +1,14 @@
-import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { NativeDispatchService } from '../services/NativeDispatchService';
 import { useAppStore } from '../utils/store';
 import { motion, AnimatePresence } from 'motion/react';
 import { SafetyLinkLogo } from './SafetyLinkLogo';
-import { Lock, ShieldAlert, X, AlertTriangle, Volume2, VolumeX, Video, Search } from 'lucide-react';
+import { SLShieldLogo } from './SLShieldLogo';
+import { Lock, ShieldAlert, X, AlertTriangle, Volume2, VolumeX, Video } from 'lucide-react';
 import { DistressVideoStream } from './DistressVideoStream';
 import { useEditorialStore } from '../utils/editorialStore';
 
-const SafetyIntelToolkit = lazy(() =>
-  import('./SafetyIntelToolkit').then((m) => ({ default: m.SafetyIntelToolkit }))
-);
-
+const KLEVA_LOGO_URL = '/media/kleva_logo/IMG_20260703_235254.svg';
 
 export const PanicButton: React.FC = () => {
   
@@ -19,7 +17,7 @@ export const PanicButton: React.FC = () => {
   const [pinError, setPinError] = useState(false);
   const [showDistressVideo, setShowDistressVideo] = useState(false);
   const [showZeroLinkHint, setShowZeroLinkHint] = useState(false);
-  const [showVerifyModal, setShowVerifyModal] = useState(false);
+  const [klevaLogoErr, setKlevaLogoErr] = useState(false);
 
   
   const { 
@@ -585,16 +583,25 @@ export const PanicButton: React.FC = () => {
               </svg>
             </button>
 
-            {/* Magnifying Glass Icon — Launches SafetyCheck */}
+            {/* Kleva AI Logo Icon — Launches Kleva AI Companion */}
             <button
               type="button"
-              data-testid="mission-control-verify-btn"
-              aria-label="Open SafetyCheck"
-              title="SafetyCheck — Lookup & Reunification Tools"
-              onClick={() => setShowVerifyModal(true)}
-              className="px-2.5 py-1.5 rounded-full flex items-center justify-center border bg-cyan-500/10 border-cyan-400/35 text-cyan-300 hover:bg-cyan-500/20 hover:border-cyan-400/60 transition-all duration-300 cursor-pointer"
+              data-testid="mission-control-kleva-btn"
+              aria-label="Open Kleva AI Assistant"
+              title="Kleva AI — Voice & Safety Companion"
+              onClick={() => useAppStore.getState().openLizzyCompanion('chat')}
+              className="px-2 py-1 rounded-full flex items-center justify-center border bg-slate-950/75 border-emerald-400/40 hover:bg-emerald-500/15 hover:border-emerald-400/70 shadow-[0_0_12px_rgba(16,185,129,0.2)] transition-all duration-300 cursor-pointer"
             >
-              <Search className="w-3.5 h-3.5" />
+              {!klevaLogoErr ? (
+                <img
+                  src={KLEVA_LOGO_URL}
+                  alt="Kleva AI"
+                  onError={() => setKlevaLogoErr(true)}
+                  className="w-5 h-5 object-contain"
+                />
+              ) : (
+                <SLShieldLogo className="w-5 h-5" />
+              )}
             </button>
 
             <button
@@ -815,56 +822,6 @@ export const PanicButton: React.FC = () => {
           onCallEnd={() => setShowDistressVideo(false)}
         />
       )}
-
-      {/* SafetyCheck Modal (launched from Magnifying Glass icon) */}
-      <AnimatePresence>
-        {showVerifyModal && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[120] bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-4"
-          >
-            <motion.div
-              initial={{ scale: 0.96, y: 16 }}
-              animate={{ scale: 1, y: 0 }}
-              exit={{ scale: 0.96, y: 16 }}
-              className="w-full max-w-5xl max-h-[92vh] bg-slate-50 dark:bg-[#071124] border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl flex flex-col overflow-hidden"
-            >
-              <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0b1830] shrink-0">
-                <div className="flex items-center gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-500">
-                    <Search className="w-4 h-4" />
-                  </div>
-                  <div className="text-left">
-                    <h3 className="text-base font-bold text-slate-900 dark:text-white tracking-tight">SafetyCheck</h3>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">Instant photo, person, link &amp; vehicle verification</p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowVerifyModal(false)}
-                  aria-label="Close SafetyCheck"
-                  className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-              <div className="flex-1 overflow-y-auto p-4 sm:p-6 text-left">
-                <Suspense
-                  fallback={
-                    <div className="py-12 text-center text-sm text-slate-400">
-                      Loading SafetyCheck...
-                    </div>
-                  }
-                >
-                  <SafetyIntelToolkit />
-                </Suspense>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
     </motion.div>
   );
 };

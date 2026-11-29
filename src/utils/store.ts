@@ -1036,26 +1036,94 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().addToast(`⏱️ Safety Walk Timeout extended by +${extraMinutes} minutes`, 'info');
   },
   attemptCancelSOS: (pin: string) => {
-    if (get().userPin === pin) {
-      set({ activeSOSState: 'IDLE' });
-      get().addAuditLog('SYSTEM', 'INFO', 'SOS Cancelled', 'SOS cancelled securely.');
+    const cleanPin = (pin || '').trim();
+    const configuredSafe = (get().userPin || '').trim();
+    const effectiveSafePin = configuredSafe.length >= 4 ? configuredSafe : '0000';
+    const configuredDuress = (get().duressPin || '').trim();
+
+    if (cleanPin === effectiveSafePin) {
+      set({ activeSOSState: 'IDLE', panicCountdown: null });
+      if (Capacitor.isNativePlatform()) {
+        NativeDispatchService.cancelNativeEmergency().catch(console.error);
+      }
+      get().addAuditLog('SYSTEM', 'INFO', 'SOS Cancelled', 'SOS disarmed securely with verified Safe PIN.');
       return true;
     }
-    if (get().duressPin && get().duressPin === pin) {
-      // Duress: pretend to cancel, but keep it active silently
-      get().addAuditLog('SYSTEM', 'SEVERE', 'DURESS PIN ENTERED', 'Pretending to cancel SOS, but keeping dispatch active.');
+
+    if (configuredDuress.length >= 4 && cleanPin === configuredDuress) {
+      // Covert Duress Trap: clear visible countdown/banner so coercive actor sees a disarmed screen,
+      // while silently escalating covert emergency dispatch to native Android + backend!
+      set({ activeSOSState: 'IDLE', panicCountdown: null });
+      get().addAuditLog(
+        'SECURITY',
+        'SEVERE',
+        'DURESS PIN ENTERED',
+        'Visually disarmed for coercive actor while silently dispatching covert emergency alert.'
+      );
+
+      const user = get().currentUser;
+      const coords = get().userLocation || { lat: 0, lng: 0 };
+      const primaryContact = (get().contacts || []).find((c: any) => c.priority === 1) || (get().contacts || [])[0];
+      const effectivePrimaryPhone = primaryContact?.phone || user?.phone || '';
+      const effectiveTargetOrg = user?.orgCode || get().currentOrg?.id || get().currentOrg?.orgCode || 'INDIVIDUAL';
+      const incidentId = `DURESS-${Date.now()}`;
+
+      if (Capacitor.isNativePlatform()) {
+        NativeDispatchService.triggerNativeDuressDispatch().catch(() => {});
+      }
+
+      // Fire silent backend alert without showing red SOS screen or toast
+      fetchBackendApi(
+        '/api/panic',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            incidentId,
+            userId: user?.id || 'USER-LIVE',
+            org_code: effectiveTargetOrg,
+            orgId: effectiveTargetOrg,
+            latitude: coords.lat,
+            longitude: coords.lng,
+            phone: user?.phone || effectivePrimaryPhone,
+            callerName: user?.fullName || user?.username || 'SafetyLink User',
+            callerNumber: user?.phone || effectivePrimaryPhone,
+            emergencyContacts: (get().contacts || []).map((c: any) => ({
+              name: c.name || c.label,
+              phone: c.phone,
+              whatsapp: c.channelType === 'WHATSAPP' || c.hasWhatsApp ? c.phone : '',
+            })),
+            description: '[DURESS COVERT ALERT] User entered Duress PIN under coercion — silent dispatch required.',
+            isDrill: false,
+            isDemo: Boolean(get().demoMode || user?.isDemo),
+            canUseAdminTwilio: true,
+            preferFcmOnline: Boolean(get().dispatchSettings.preferFcmOnline),
+            smsCooldownMinutes:
+              typeof get().dispatchSettings.pcmCooldownMinutes === 'number'
+                ? get().dispatchSettings.pcmCooldownMinutes
+                : 5,
+          }),
+        },
+        get().customBackendUrl
+      ).catch(() => {});
+
       return true;
     }
+
     return false;
   },
   setUserPin: (pin: string) => {
-    set({ userPin: pin });
-    localStorage.setItem('sl_user_pin', JSON.stringify(pin));
+    const clean = pin.replace(/\D/g, '').slice(0, 4);
+    set({ userPin: clean });
+    localStorage.setItem('sl_user_pin', JSON.stringify(clean));
+    NativeDispatchService.syncSecurityPinsToNative(clean, get().duressPin || '').catch(() => {});
     import('../services/ProfileSync').then(({ syncProfile }) => syncProfile()).catch(() => {});
   },
   setDuressPin: (pin: string) => {
-    set({ duressPin: pin });
-    localStorage.setItem('sl_duress_pin', JSON.stringify(pin));
+    const clean = pin.replace(/\D/g, '').slice(0, 4);
+    set({ duressPin: clean });
+    localStorage.setItem('sl_duress_pin', JSON.stringify(clean));
+    NativeDispatchService.syncSecurityPinsToNative(get().userPin || '', clean).catch(() => {});
     import('../services/ProfileSync').then(({ syncProfile }) => syncProfile()).catch(() => {});
   },
   setMedicalPassport: (data) => {
