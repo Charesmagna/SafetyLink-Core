@@ -1,18 +1,19 @@
 {
-  "version": "1.1.1222",
-  "buildNumber": 1222,
+  "version": "1.1.1249",
+  "buildNumber": 1249,
   "channel": "v1",
-  "testingVersion": "1.1.1222",
-  "testingBuildNumber": 1222,
-  "buildTime": "2026-11-27T14:14:16Z",
-  "releaseName": "SafetyLink Core v1.1.1222 (Official Stable v1)",
+  "testingVersion": "1.1.1251",
+  "testingBuildNumber": 1251,
+  "buildTime": "2026-11-29T09:50:50Z",
+  "releaseName": "SafetyLink Core v1.1.1249 (Official Stable v1)",
   "apkUrl": "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/v1/safetylink.apk",
-  "githubApkUrl": "https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.1222/SafetyLink-v1.1.1222-Signed.apk",
+  "betaApkUrl": "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/beta/safetylink.apk",
+  "githubApkUrl": "https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.1249/SafetyLink-v1.1.1249-Signed.apk",
   "liveWebUrl": "https://safetylink.online",
   "features": [
-    "Official Signed Version 1 Stable APK from main (v1.1.1222 · Build #1222)",
-    "Live Google Maps + 3D Campus Simulation with Autonomous Drones, LimX Robots & Dynamic IoT",
-    "Secure server-side ThingsBoard Cloud HTTP Integration proxy",
-    "Real-time Edit Environment live dashboards & GitHub OTA channel trail"
+    "Official Signed Version 1 Stable APK from main (v1.1.1249 · Build #1249)",
+    "Beta Test Track APK (v1.1.1251 · Build #1251) with Reverse Face Search & Forced PIN Countdown",
+    "Live Google Maps + 3D Command Globe + Security & PIN Hub",
+    "Real-time Deployment Status monitoring & Beta/Main GitHub OTA Publisher"
   ]
 }

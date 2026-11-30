@@ -8,6 +8,10 @@ on:
       - '.github/workflows/deploy-worker.yml'
   workflow_dispatch:
 
+concurrency:
+  group: deploy-cloudflare-worker
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest

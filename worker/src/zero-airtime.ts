@@ -24,6 +24,7 @@ export interface ZeroEnv {
   SMSGATE_BASE_URL?: string;
   SMSGATE_DEVICE_ID?: string;
   SMSGATE_SIM_NUMBER?: string;
+  SMSGATE_FALLBACK_SIM_NUMBER?: string;
   SMS_GATEWAY_API_URL?: string;
   SMS_GATEWAY_CLOUD_USERNAME?: string;
   SMS_GATEWAY_CLOUD_PASSWORD?: string;
@@ -55,6 +56,7 @@ export function resolveSmsGateConfig(env: Partial<ZeroEnv> & Record<string, any>
   messagesUrl: string;
   deviceId: string;
   simNumber?: number;
+  fallbackSimNumber?: number;
 } {
   const username = String(env.SMSGATE_USERNAME || env.SMS_GATEWAY_CLOUD_USERNAME || '').trim();
   const password = String(env.SMSGATE_PASSWORD || env.SMS_GATEWAY_CLOUD_PASSWORD || '').trim();
@@ -62,6 +64,8 @@ export function resolveSmsGateConfig(env: Partial<ZeroEnv> & Record<string, any>
   const deviceId = String(env.SMSGATE_DEVICE_ID || env.SMS_GATEWAY_CLOUD_DEVICE_ID || '').trim();
   const rawSim = String(env.SMSGATE_SIM_NUMBER || env.SMS_GATEWAY_DEFAULT_SIM || '').trim();
   const parsedSim = /^[12]$/.test(rawSim) ? Number(rawSim) : undefined;
+  const rawFallbackSim = String(env.SMSGATE_FALLBACK_SIM_NUMBER || '').trim();
+  const parsedFallbackSim = /^[12]$/.test(rawFallbackSim) ? Number(rawFallbackSim) : undefined;
   return {
     configured: Boolean(username && password),
     username,
@@ -69,6 +73,7 @@ export function resolveSmsGateConfig(env: Partial<ZeroEnv> & Record<string, any>
     messagesUrl: normalizeSmsGateMessagesUrl(baseUrl),
     deviceId,
     simNumber: parsedSim,
+    fallbackSimNumber: parsedFallbackSim,
   };
 }
 
@@ -141,6 +146,20 @@ export async function ensureZeroAirtimeSchema(db: D1Database): Promise<void> {
       network TEXT,
       last_alert_at INTEGER
     )`,
+    `CREATE TABLE IF NOT EXISTS sl_smsgate_outbox (
+      message_id TEXT PRIMARY KEY,
+      event_id TEXT,
+      recipient_phone TEXT NOT NULL,
+      sms_body TEXT NOT NULL,
+      sim_number INTEGER,
+      state TEXT NOT NULL DEFAULT 'QUEUED',
+      failure_reason TEXT,
+      failover_attempted INTEGER NOT NULL DEFAULT 0,
+      failover_provider TEXT,
+      failover_ok INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`,
   ];
   for (const sql of statements) await db.prepare(sql).run();
 
@@ -151,6 +170,40 @@ export async function ensureZeroAirtimeSchema(db: D1Database): Promise<void> {
   await db.prepare('ALTER TABLE sl_pcm_events ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0').run().catch(() => {});
   await db.prepare('ALTER TABLE sl_pcm_events ADD COLUMN last_attempt_at INTEGER').run().catch(() => {});
   await db.prepare('ALTER TABLE sl_pcm_events ADD COLUMN last_result TEXT').run().catch(() => {});
+  await db.prepare('ALTER TABLE sl_smsgate_outbox ADD COLUMN failover_attempted INTEGER NOT NULL DEFAULT 0').run().catch(() => {});
+}
+
+export async function recordSmsGateOutbox(
+  env: ZeroEnv,
+  entry: {
+    messageId?: string;
+    eventId?: string;
+    recipientPhone: string;
+    smsBody: string;
+    simNumber?: number;
+  }
+): Promise<void> {
+  if (!env.DB || !entry.messageId) return;
+  try {
+    await ensureZeroAirtimeSchema(env.DB);
+    const now = Date.now();
+    await env.DB.prepare(
+      `INSERT INTO sl_smsgate_outbox
+         (message_id, event_id, recipient_phone, sms_body, sim_number, state, failover_attempted, failover_ok, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'QUEUED', 0, 0, ?, ?)
+       ON CONFLICT(message_id) DO UPDATE SET updated_at = excluded.updated_at`
+    ).bind(
+      String(entry.messageId).slice(0, 128),
+      entry.eventId ? String(entry.eventId).slice(0, 128) : null,
+      toE164(entry.recipientPhone) || String(entry.recipientPhone).slice(0, 32),
+      String(entry.smsBody || '').slice(0, 600),
+      typeof entry.simNumber === 'number' ? entry.simNumber : null,
+      now,
+      now
+    ).run();
+  } catch (err) {
+    console.warn('[SMSGate Outbox] Failed to persist outbound tracking row:', err);
+  }
 }
 
 export async function syncProfile(env: ZeroEnv, body: any, presentedToken: string): Promise<{ status: number; json: any }> {
@@ -242,7 +295,12 @@ async function loadContacts(env: ZeroEnv, phone: string): Promise<{ name: string
   };
 }
 
-async function sendViaSmsGateOnce(env: ZeroEnv, to: string, smsBody: string): Promise<{
+async function sendViaSmsGateOnce(
+  env: ZeroEnv,
+  to: string,
+  smsBody: string,
+  opts?: { eventId?: string; simNumberOverride?: number }
+): Promise<{
   to: string;
   channel: 'SMS';
   provider: 'smsgate';
@@ -265,6 +323,7 @@ async function sendViaSmsGateOnce(env: ZeroEnv, to: string, smsBody: string): Pr
       retryable: false,
     };
   }
+  const activeSim = typeof opts?.simNumberOverride === 'number' ? opts.simNumberOverride : cfg.simNumber;
   try {
     const r = await fetch(cfg.messagesUrl, {
       method: 'POST',
@@ -273,7 +332,8 @@ async function sendViaSmsGateOnce(env: ZeroEnv, to: string, smsBody: string): Pr
         textMessage: { text: smsBody },
         phoneNumbers: [to],
         ...(cfg.deviceId ? { deviceId: cfg.deviceId } : {}),
-        ...(cfg.simNumber ? { simNumber: cfg.simNumber } : {}),
+        ...(activeSim ? { simNumber: activeSim } : {}),
+        withDeliveryReport: false,
         ttl: 1800,
         priority: 100,
       }),
@@ -283,6 +343,16 @@ async function sendViaSmsGateOnce(env: ZeroEnv, to: string, smsBody: string): Pr
     try { responseBody = responseText ? JSON.parse(responseText) : {}; } catch { /* retain response text */ }
     const smsOk = r.ok;
     const retryable = !smsOk && (r.status === 429 || r.status >= 500);
+    const messageId = responseBody.id || responseBody.messageId || undefined;
+    if (smsOk && messageId) {
+      await recordSmsGateOutbox(env, {
+        messageId,
+        eventId: opts?.eventId,
+        recipientPhone: to,
+        smsBody,
+        simNumber: activeSim,
+      });
+    }
     return {
       to,
       channel: 'SMS',
@@ -290,7 +360,7 @@ async function sendViaSmsGateOnce(env: ZeroEnv, to: string, smsBody: string): Pr
       ok: smsOk,
       status: r.status,
       state: smsOk ? 'QUEUED' : 'REJECTED',
-      messageId: responseBody.id || responseBody.messageId || undefined,
+      messageId,
       detail: smsOk ? undefined : responseText,
       retryable,
     };
@@ -307,11 +377,17 @@ async function sendViaSmsGateOnce(env: ZeroEnv, to: string, smsBody: string): Pr
   }
 }
 
-async function sendViaSmsGateWithRetry(env: ZeroEnv, to: string, smsBody: string, maxAttempts = 2) {
-  let lastResult = await sendViaSmsGateOnce(env, to, smsBody);
+async function sendViaSmsGateWithRetry(
+  env: ZeroEnv,
+  to: string,
+  smsBody: string,
+  maxAttempts = 2,
+  opts?: { eventId?: string }
+) {
+  let lastResult = await sendViaSmsGateOnce(env, to, smsBody, opts);
   for (let attempt = 1; attempt < maxAttempts && !lastResult.ok && lastResult.retryable; attempt++) {
     await new Promise(resolve => setTimeout(resolve, 150 * attempt));
-    lastResult = await sendViaSmsGateOnce(env, to, smsBody);
+    lastResult = await sendViaSmsGateOnce(env, to, smsBody, opts);
   }
   return {
     to: lastResult.to,
@@ -323,6 +399,247 @@ async function sendViaSmsGateWithRetry(env: ZeroEnv, to: string, smsBody: string
     messageId: lastResult.messageId,
     detail: lastResult.detail,
     smsBody,
+  };
+}
+
+/**
+ * Processes real-time delivery webhooks emitted by SMSGate (`sms:sent`, `sms:delivered`, `sms:failed`).
+ * When Android SmsManager fails (e.g. `RESULT_ERROR_GENERIC_FAILURE` on a Rain data-only or R0 SIM),
+ * SafetyLink records the real error and automatically fails over to an alternate SIM, Twilio,
+ * Africa's Talking, and/or FCM Loud Alarm so emergency SMS alerts are never silently dropped.
+ */
+export async function handleSmsGateDeliveryWebhook(
+  env: ZeroEnv,
+  webhookEvent: string,
+  body: any
+): Promise<{ status: number; json: any }> {
+  const normalizedEvent = String(webhookEvent || '').trim().toLowerCase();
+  const payload = body && typeof body.payload === 'object' && body.payload ? body.payload : {};
+  const messageId = String(payload.messageId || body?.messageId || payload.id || body?.id || '').trim().slice(0, 128);
+  const recipientPhone = toE164(String(payload.phoneNumber || body?.phoneNumber || '').trim());
+  const reason = String(
+    payload.reason || body?.reason || payload.error || body?.error || 'RESULT_ERROR_GENERIC_FAILURE'
+  ).trim().slice(0, 300);
+  const simRaw = payload.simNumber ?? body?.simNumber;
+  const simNumber = /^[12]$/.test(String(simRaw ?? '')) ? Number(simRaw) : null;
+  const now = Date.now();
+
+  if (!env.DB) {
+    return { status: 200, json: { ok: true, event: normalizedEvent, messageId, tracked: false } };
+  }
+  await ensureZeroAirtimeSchema(env.DB);
+
+  if (normalizedEvent === 'sms:sent') {
+    if (messageId) {
+      await env.DB.prepare(
+        `UPDATE sl_smsgate_outbox
+         SET state = CASE WHEN state = 'DELIVERED' THEN 'DELIVERED' ELSE 'SENT' END,
+             sim_number = COALESCE(?, sim_number),
+             updated_at = ?
+         WHERE message_id = ?`
+      ).bind(simNumber, now, messageId).run().catch(() => {});
+    }
+    return { status: 200, json: { ok: true, event: normalizedEvent, messageId, state: 'SENT' } };
+  }
+
+  if (normalizedEvent === 'sms:delivered') {
+    if (messageId) {
+      await env.DB.prepare(
+        `UPDATE sl_smsgate_outbox
+         SET state = 'DELIVERED',
+             sim_number = COALESCE(?, sim_number),
+             updated_at = ?
+         WHERE message_id = ?`
+      ).bind(simNumber, now, messageId).run().catch(() => {});
+    }
+    return { status: 200, json: { ok: true, event: normalizedEvent, messageId, state: 'DELIVERED' } };
+  }
+
+  if (normalizedEvent !== 'sms:failed') {
+    return { status: 200, json: { ok: true, alerted: false, ignoredEvent: normalizedEvent } };
+  }
+
+  // sms:failed — record exact Android SmsManager failure and trigger single-shot emergency failover
+  const existing = messageId
+    ? await env.DB.prepare(
+        `SELECT message_id, event_id, recipient_phone, sms_body, sim_number, failover_attempted
+         FROM sl_smsgate_outbox WHERE message_id = ? LIMIT 1`
+      ).bind(messageId).first<{
+        message_id: string;
+        event_id: string | null;
+        recipient_phone: string;
+        sms_body: string;
+        sim_number: number | null;
+        failover_attempted: number;
+      }>().catch(() => null)
+    : null;
+
+  if (!existing) {
+    // Message was sent outside the Worker (e.g. GitHub Actions test or direct SMSGate call).
+    // Still log the failure in sl_smsgate_outbox so Admin Portal / Gateway Health exposes it immediately.
+    const syntheticId = messageId || `ext-fail-${now}`;
+    await env.DB.prepare(
+      `INSERT INTO sl_smsgate_outbox
+         (message_id, event_id, recipient_phone, sms_body, sim_number, state, failure_reason, failover_attempted, failover_ok, created_at, updated_at)
+       VALUES (?, NULL, ?, '[external/untracked SMSGate message]', ?, 'FAILED', ?, 1, 0, ?, ?)
+       ON CONFLICT(message_id) DO UPDATE SET state = 'FAILED', failure_reason = excluded.failure_reason, updated_at = excluded.updated_at`
+    ).bind(syntheticId, recipientPhone || 'unknown', simNumber, reason, now, now).run().catch(() => {});
+    console.error('[SMSGate sms:failed] Untracked message failed on gateway phone:', { messageId: syntheticId, reason });
+    return {
+      status: 200,
+      json: { ok: true, event: 'sms:failed', messageId: syntheticId, state: 'FAILED', reason, failover: 'SKIPPED_UNTRACKED' },
+    };
+  }
+
+  // Atomic idempotency claim so repeated webhook deliveries never double-failover
+  const claim = await env.DB.prepare(
+    `UPDATE sl_smsgate_outbox
+     SET state = 'FAILED', failure_reason = ?, failover_attempted = 1, updated_at = ?
+     WHERE message_id = ? AND failover_attempted = 0`
+  ).bind(reason, now, existing.message_id).run().catch(() => ({ meta: { changes: 0 } } as any));
+
+  const claimed = Number(claim?.meta?.changes ?? 0) > 0;
+  if (!claimed) {
+    return {
+      status: 200,
+      json: { ok: true, event: 'sms:failed', messageId: existing.message_id, state: 'FAILED', reason, failover: 'ALREADY_ATTEMPTED' },
+    };
+  }
+
+  console.error('[SMSGate sms:failed] Gateway phone failed to send emergency SMS — initiating failover:', {
+    messageId: existing.message_id,
+    eventId: existing.event_id,
+    reason,
+  });
+
+  const targetPhone = toE164(existing.recipient_phone || recipientPhone);
+  const smsBody = existing.sms_body;
+  let failoverProvider = '';
+  let failoverOk = false;
+  const failoverErrors: string[] = [];
+
+  // Failover 1: Alternate SIM slot on the gateway phone (if explicitly configured & different from failed SIM)
+  const sgCfg = resolveSmsGateConfig(env);
+  const failedSim = simNumber ?? existing.sim_number ?? sgCfg.simNumber;
+  if (
+    targetPhone &&
+    sgCfg.configured &&
+    sgCfg.fallbackSimNumber &&
+    sgCfg.fallbackSimNumber !== failedSim
+  ) {
+    const altRes = await sendViaSmsGateOnce(env, targetPhone, smsBody, {
+      eventId: existing.event_id || undefined,
+      simNumberOverride: sgCfg.fallbackSimNumber,
+    });
+    if (altRes.ok) {
+      failoverProvider = `smsgate_sim${sgCfg.fallbackSimNumber}`;
+      failoverOk = true;
+    } else {
+      failoverErrors.push(`smsgate_sim${sgCfg.fallbackSimNumber}:${altRes.detail || altRes.state}`);
+    }
+  }
+
+  // Failover 2: Twilio SMS
+  const twSid = String(env.TWILIO_SID || '').trim();
+  const twToken = String(env.TWILIO_AUTH_TOKEN || '').trim();
+  const twFrom = String(env.TWILIO_NUMBER || '').trim();
+  if (!failoverOk && targetPhone && twSid && twToken && twFrom) {
+    try {
+      const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${twSid}/Messages.json`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${btoa(`${twSid}:${twToken}`)}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ From: twFrom, To: targetPhone, Body: smsBody }).toString(),
+      });
+      if (r.ok) {
+        failoverProvider = 'twilio';
+        failoverOk = true;
+      } else {
+        const errTxt = (await r.text().catch(() => '')).slice(0, 160);
+        failoverErrors.push(`twilio:${r.status}:${errTxt}`);
+      }
+    } catch (e: any) {
+      failoverErrors.push(`twilio:${String(e?.message || e).slice(0, 120)}`);
+    }
+  }
+
+  // Failover 3: Africa's Talking SMS
+  const atKey = String(env.AT_API_KEY || '').trim();
+  const atUser = String(env.AT_USERNAME || '').trim();
+  if (!failoverOk && targetPhone && atKey && atUser) {
+    try {
+      const r = await fetch('https://api.africastalking.com/version1/messaging', {
+        method: 'POST',
+        headers: {
+          apiKey: atKey,
+          Accept: 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ username: atUser, to: targetPhone, message: smsBody }).toString(),
+      });
+      if (r.ok) {
+        failoverProvider = 'africastalking';
+        failoverOk = true;
+      } else {
+        const errTxt = (await r.text().catch(() => '')).slice(0, 160);
+        failoverErrors.push(`africastalking:${r.status}:${errTxt}`);
+      }
+    } catch (e: any) {
+      failoverErrors.push(`africastalking:${String(e?.message || e).slice(0, 120)}`);
+    }
+  }
+
+  // Failover 4: Backup FCM Loud Alarm if SMS failover couldn't send
+  if (!failoverOk && targetPhone && env.FCM_SERVICE_ACCOUNT && env.DB) {
+    try {
+      const tokens = await tokensForPhone(env.DB, targetPhone);
+      for (const devToken of tokens) {
+        const fcmRes = await sendLoudAlarm(
+          env.FCM_SERVICE_ACCOUNT,
+          devToken,
+          '🚨 EMERGENCY: SafetyLink Alert',
+          smsBody.slice(0, 240),
+          {
+            triggerSource: 'SMSGATE_FAILOVER',
+            ...(existing.event_id ? { incidentId: existing.event_id, eventId: existing.event_id } : {}),
+          }
+        ).catch((e: any) => ({ ok: false, status: 500, error: String(e?.message || e), unregistered: false }));
+        if (fcmRes.ok) {
+          failoverProvider = 'fcm_loud_alarm';
+          failoverOk = true;
+        } else if (fcmRes.unregistered) {
+          await pruneDeviceToken(env.DB, devToken);
+        }
+      }
+    } catch (e: any) {
+      failoverErrors.push(`fcm:${String(e?.message || e).slice(0, 120)}`);
+    }
+  }
+
+  const finalReason = failoverErrors.length > 0
+    ? `${reason} | failover: ${failoverErrors.join('; ')}`.slice(0, 480)
+    : reason;
+
+  await env.DB.prepare(
+    `UPDATE sl_smsgate_outbox
+     SET failover_provider = ?, failover_ok = ?, failure_reason = ?, updated_at = ?
+     WHERE message_id = ?`
+  ).bind(failoverProvider || null, failoverOk ? 1 : 0, finalReason, Date.now(), existing.message_id).run().catch(() => {});
+
+  return {
+    status: 200,
+    json: {
+      ok: true,
+      event: 'sms:failed',
+      messageId: existing.message_id,
+      state: 'FAILED',
+      reason,
+      failoverOk,
+      failoverProvider: failoverProvider || null,
+      failoverErrors: failoverErrors.length ? failoverErrors : undefined,
+    },
   };
 }
 
@@ -439,7 +756,7 @@ async function notifyContacts(env: ZeroEnv, opts: {
     })();
 
     const smsTask = (async () => {
-      const res = await sendViaSmsGateWithRetry(env, to, smsBody, 2);
+      const res = await sendViaSmsGateWithRetry(env, to, smsBody, 2, { eventId: opts.eventId });
       results.push(res);
     })();
 
@@ -713,12 +1030,39 @@ export async function getGatewayHealth(env: ZeroEnv): Promise<{ status: number; 
   if (!env.DB) return { status: 503, json: { error: 'Database not configured' } };
   await ensureZeroAirtimeSchema(env.DB);
   const now = Date.now();
+  const since24h = now - 24 * 60 * 60_000;
   const { results: gateways } = await env.DB.prepare(
     'SELECT gateway_id, last_seen, battery, sim_slot, network, last_alert_at FROM sl_gateway_health ORDER BY last_seen DESC LIMIT 10'
   ).all<{ gateway_id: string; last_seen: number; battery: number | null; sim_slot: string | null; network: string | null; last_alert_at: number | null }>();
   const pendingRow = await env.DB.prepare(
     "SELECT COUNT(*) AS cnt FROM sl_pcm_retries WHERE status = 'PENDING'"
   ).first<{ cnt: number }>();
+
+  const outboxStats = await env.DB.prepare(
+    `SELECT
+       COUNT(*) AS total,
+       SUM(CASE WHEN state = 'QUEUED' THEN 1 ELSE 0 END) AS queued,
+       SUM(CASE WHEN state = 'SENT' THEN 1 ELSE 0 END) AS sent,
+       SUM(CASE WHEN state = 'DELIVERED' THEN 1 ELSE 0 END) AS delivered,
+       SUM(CASE WHEN state = 'FAILED' THEN 1 ELSE 0 END) AS failed,
+       SUM(CASE WHEN failover_ok = 1 THEN 1 ELSE 0 END) AS failover_ok
+     FROM sl_smsgate_outbox
+     WHERE created_at >= ?`
+  ).bind(since24h).first<{
+    total: number;
+    queued: number;
+    sent: number;
+    delivered: number;
+    failed: number;
+    failover_ok: number;
+  }>().catch(() => null);
+
+  const lastFailure = await env.DB.prepare(
+    `SELECT failure_reason, updated_at, sim_number
+     FROM sl_smsgate_outbox
+     WHERE state = 'FAILED'
+     ORDER BY updated_at DESC LIMIT 1`
+  ).first<{ failure_reason: string | null; updated_at: number | null; sim_number: number | null }>().catch(() => null);
 
   const list = (gateways || []).map((g) => {
     const ageMs = Math.max(0, now - Number(g.last_seen || 0));
@@ -733,6 +1077,10 @@ export async function getGatewayHealth(env: ZeroEnv): Promise<{ status: number; 
     };
   });
 
+  const sentCount = Number(outboxStats?.sent || 0);
+  const deliveredCount = Number(outboxStats?.delivered || 0);
+  const failedCount = Number(outboxStats?.failed || 0);
+
   return {
     status: 200,
     json: {
@@ -740,6 +1088,18 @@ export async function getGatewayHealth(env: ZeroEnv): Promise<{ status: number; 
       anyOnline: list.some((g) => g.online),
       staleThresholdMinutes: Math.round(GATEWAY_STALE_MS / 60_000),
       pendingRetries: Number(pendingRow?.cnt || 0),
+      smsgate24h: {
+        total: Number(outboxStats?.total || 0),
+        queued: Number(outboxStats?.queued || 0),
+        sent: sentCount,
+        delivered: deliveredCount,
+        failed: failedCount,
+        failoverSucceeded: Number(outboxStats?.failover_ok || 0),
+        healthy: failedCount === 0 || (sentCount + deliveredCount) > failedCount,
+        lastFailureReason: lastFailure?.failure_reason || null,
+        lastFailedAt: lastFailure?.updated_at || null,
+        lastFailedSim: lastFailure?.sim_number ?? null,
+      },
       gateways: list,
     },
   };

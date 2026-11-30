@@ -61,10 +61,10 @@ function generatePairingCode(): string {
 
 async function addContactToServerProfile(db: any, ownerPhone: string, ownerName: string, contactPhone: string, contactName: string) {
   const now = Date.now();
-  const existingProfile = await db
+  const existingProfile = (await db
     .prepare('SELECT phone FROM sl_profiles WHERE phone = ?')
     .bind(ownerPhone)
-    .first<{ phone: string }>();
+    .first()) as { phone: string } | null;
 
   if (!existingProfile) {
     await db
@@ -73,10 +73,10 @@ async function addContactToServerProfile(db: any, ownerPhone: string, ownerName:
       .run();
   }
 
-  const existingContacts = await db
+  const existingContacts = (await db
     .prepare('SELECT contact_phone, sort_order FROM sl_contacts WHERE owner_phone = ?')
     .bind(ownerPhone)
-    .all<{ contact_phone: string; sort_order: number }>();
+    .all()) as { results?: Array<{ contact_phone: string; sort_order: number }> } | null;
 
   const rows = existingContacts?.results || [];
   const normalizedTarget = normalizeDevicePhone(contactPhone);
@@ -129,10 +129,10 @@ export async function resolveQrLink(db: any, rawCode: string) {
     return { status: 400, json: { ok: false, error: 'Invalid pairing code format (expected SL-XXXXXX).' } };
   }
   await ensureQrLinkTables(db);
-  const row = await db
+  const row = (await db
     .prepare('SELECT code, owner_phone, owner_name, expires_at FROM sl_qr_links WHERE code = ?')
     .bind(cleanCode)
-    .first<{ code: string; owner_phone: string; owner_name: string; expires_at: number }>();
+    .first()) as { code: string; owner_phone: string; owner_name: string; expires_at: number } | null;
 
   if (!row || Number(row.expires_at) < Date.now()) {
     return { status: 404, json: { ok: false, error: 'Pairing code expired or not found. Ask your contact to refresh their QR code.' } };
@@ -176,10 +176,10 @@ export async function claimQrLink(
 
   const cleanCode = String(body.code || '').trim().toUpperCase();
   if (cleanCode && /^SL-[A-Z0-9]{6}$/.test(cleanCode)) {
-    const row = await db
+    const row = (await db
       .prepare('SELECT owner_phone, owner_name, expires_at FROM sl_qr_links WHERE code = ?')
       .bind(cleanCode)
-      .first<{ owner_phone: string; owner_name: string; expires_at: number }>();
+      .first()) as { owner_phone: string; owner_name: string; expires_at: number } | null;
     if (row && Number(row.expires_at) >= Date.now()) {
       targetPhone = normalizeDevicePhone(row.owner_phone);
       targetName = row.owner_name || targetName;
@@ -233,7 +233,7 @@ export async function getIncomingMutualLinks(db: any, rawPhone: string, acknowle
   }
   await ensureQrLinkTables(db);
   const placeholders = variants.map(() => '?').join(', ');
-  const res = await db
+  const res = (await db
     .prepare(
       `SELECT id, linked_phone, linked_name, mode, created_at
        FROM sl_mutual_links
@@ -241,7 +241,7 @@ export async function getIncomingMutualLinks(db: any, rawPhone: string, acknowle
        ORDER BY created_at DESC LIMIT 20`,
     )
     .bind(...variants)
-    .all<{ id: string; linked_phone: string; linked_name: string; mode: string; created_at: number }>();
+    .all()) as { results?: Array<{ id: string; linked_phone: string; linked_name: string; mode: string; created_at: number }> } | null;
 
   const links = res?.results || [];
   if (acknowledge && links.length > 0) {

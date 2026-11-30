@@ -45,7 +45,10 @@ export function DownloadPage({ onLogin }: Props) {
 
             if (apkAsset) {
               const rawTag = String(r.tag_name || 'v1.1');
-              const isBetaTag = /beta|exp|v2/i.test(rawTag) || /beta|experimental/i.test(String(r.name || ''));
+              const isBetaTag =
+                Boolean(r.prerelease) ||
+                /beta|exp|v2/i.test(rawTag) ||
+                /beta|experimental/i.test(String(r.name || ''));
               const cleanName = isBetaTag
                 ? `SafetyLink Beta (${rawTag})`
                 : `SafetyLink APK (${rawTag})`;
@@ -68,10 +71,10 @@ export function DownloadPage({ onLogin }: Props) {
             setLatestRelease(qualified[0]);
           } else {
             const fallback: ReleaseItem = {
-              version: 'v1.1.1222',
+              version: 'v1.1.1249',
               name: 'SafetyLink APK',
               publishedAt: 'Verified Release',
-              sizeMb: '105.4',
+              sizeMb: '107.8',
               apkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk',
               isLatest: true,
             };

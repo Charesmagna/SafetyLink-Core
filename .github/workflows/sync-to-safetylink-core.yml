@@ -1,8 +1,6 @@
 name: Sync Staging Repo to SafetyLink-Core Main
 
 on:
-  push:
-    branches: [main, master]
   workflow_dispatch:
 
 jobs:

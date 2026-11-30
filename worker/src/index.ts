@@ -31,10 +31,12 @@ import {
   extractMsisdn,
   gatewayNumber,
   getGatewayHealth,
+  handleSmsGateDeliveryWebhook,
   inboundPcm,
   locatePcm,
   processPendingPcmRetries,
   recordGatewayHeartbeat,
+  recordSmsGateOutbox,
   resolveSmsGateConfig,
   syncProfile,
 } from './zero-airtime';
@@ -77,6 +79,7 @@ export interface Env {
   SMSGATE_BASE_URL?: string;
   SMSGATE_DEVICE_ID?: string;
   SMSGATE_SIM_NUMBER?: string;
+  SMSGATE_FALLBACK_SIM_NUMBER?: string;
   SMS_GATEWAY_API_URL?: string;
   SMS_GATEWAY_CLOUD_USERNAME?: string;
   SMS_GATEWAY_CLOUD_PASSWORD?: string;
@@ -436,18 +439,46 @@ async function fireAllAlerts(
         let smsOk = false;
         const sgCfg = resolveSmsGateConfig(env as any);
         if (sgCfg.configured) {
-          smsOk = await attempt('SMS', 'smsgate', to, () => fetch(sgCfg.messagesUrl, {
-            method: 'POST',
-            headers: { Authorization: 'Basic ' + btoa(`${sgCfg.username}:${sgCfg.password}`), 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              textMessage: { text: smsBody },
-              phoneNumbers: [to],
-              ...(sgCfg.deviceId ? { deviceId: sgCfg.deviceId } : {}),
-              ...(sgCfg.simNumber ? { simNumber: sgCfg.simNumber } : {}),
-              ttl: 1800,
-              priority: 100,
-            }),
-          }));
+          try {
+            const sgRes = await fetch(sgCfg.messagesUrl, {
+              method: 'POST',
+              headers: { Authorization: 'Basic ' + btoa(`${sgCfg.username}:${sgCfg.password}`), 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                textMessage: { text: smsBody },
+                phoneNumbers: [to],
+                ...(sgCfg.deviceId ? { deviceId: sgCfg.deviceId } : {}),
+                ...(sgCfg.simNumber ? { simNumber: sgCfg.simNumber } : {}),
+                withDeliveryReport: false,
+                ttl: 1800,
+                priority: 100,
+              }),
+            });
+            const sgText = (await sgRes.text().catch(() => '')).slice(0, 300);
+            let sgParsed: any = {};
+            try { sgParsed = sgText ? JSON.parse(sgText) : {}; } catch { /* retain raw text */ }
+            const sgMsgId = sgParsed?.id || sgParsed?.messageId || undefined;
+            smsOk = sgRes.ok;
+            if (smsOk && sgMsgId) {
+              await recordSmsGateOutbox(env as any, {
+                messageId: sgMsgId,
+                recipientPhone: to,
+                smsBody,
+                simNumber: sgCfg.simNumber,
+              });
+            }
+            results.push({
+              channel: 'SMS',
+              provider: 'smsgate',
+              to,
+              ok: sgRes.ok,
+              status: sgRes.status,
+              detail: sgRes.ok ? `QUEUED (id=${sgMsgId || 'n/a'}; awaiting handset confirmation)` : sgText.slice(0, 180),
+            });
+            if (!sgRes.ok) console.error(`[smsgate SMS] ${sgRes.status} ${sgText.slice(0, 180)}`);
+          } catch (sgErr: any) {
+            results.push({ channel: 'SMS', provider: 'smsgate', to, ok: false, detail: String(sgErr?.message || sgErr).slice(0, 180) });
+            console.error('[smsgate SMS]', sgErr);
+          }
         }
         if (!smsOk && twAuth && tw.from) smsOk = await attempt('SMS', 'twilio', to, () => twPost('Messages', { From: tw.from, To: to, Body: smsBody }));
         if (!smsOk && at.key && at.username) {
@@ -1584,13 +1615,13 @@ app.on('POST', ['/api/auth/register-user', '/api/register'], async (c) => {
     // Immediately register zero-airtime / platform profile record when phone is provided
     let profileToken = '';
     if (phone && phone.replace(/[^0-9]/g, '').length >= 7) {
-      const synced = await syncProfile(c.env.DB!, {
+      const synced = await syncProfile(c.env, {
         phone,
         name: fullName,
         orgCode: orgCode || 'INDIVIDUAL',
         contacts: [],
       }, '').catch(() => null);
-      if (synced?.ok && synced.token) profileToken = synced.token;
+      if (synced?.status === 200 && synced.json?.token) profileToken = String(synced.json.token);
     }
 
     const token = await makeToken(c.env, { userId: id, orgId: orgCode || null, username, role, tokenVersion: 1 });
@@ -1793,13 +1824,13 @@ app.post('/api/auth/google', async (c) => {
 
   let profileToken = '';
   if (user.phone && String(user.phone).replace(/[^0-9]/g, '').length >= 7) {
-    const synced = await syncProfile(c.env.DB!, {
+    const synced = await syncProfile(c.env, {
       phone: user.phone,
       name: user.full_name || user.username,
       orgCode: user.org_id || 'INDIVIDUAL',
       contacts: [],
     }, '').catch(() => null);
-    if (synced?.ok && synced.token) profileToken = synced.token;
+    if (synced?.status === 200 && synced.json?.token) profileToken = String(synced.json.token);
   }
 
   const token = await makeToken(c.env, {
@@ -2012,6 +2043,8 @@ app.get('/webhook/pcm/:token', (c) => {
 });
 app.get('/webhook/pcm', (c) => c.json({ ok: true, service: 'SafetyLink PCM webhook', hint: 'POST with token' }, 200));
 app.post('/api/webhook/pcm', async (c) => handlePcmWebhook(c));
+app.post('/webhook/smsgate', async (c) => handlePcmWebhook(c));
+app.post('/webhook/smsgate/:token', async (c) => handlePcmWebhook(c));
 app.post('/api/rl/sms', async (c) => handlePcmWebhook(c));
 app.post('/webhook/rl', async (c) => handlePcmWebhook(c));
 
@@ -2332,6 +2365,10 @@ async function handlePcmWebhookInner(c: any) {
       network: body.payload?.network ?? body.network,
     }).catch(() => ({ json: { ok: true }, status: 200 }));
     return c.json({ ok: true, event: 'system:ping', heartbeat: hb.json }, 200);
+  }
+  if (webhookEvent === 'sms:sent' || webhookEvent === 'sms:delivered' || webhookEvent === 'sms:failed') {
+    const deliveryOutcome = await handleSmsGateDeliveryWebhook(c.env, webhookEvent, body);
+    return c.json(deliveryOutcome.json, deliveryOutcome.status as any);
   }
   if (webhookEvent && webhookEvent.startsWith('sms:') && webhookEvent !== 'sms:received') {
     return c.json({ ok: true, alerted: false, ignoredEvent: webhookEvent }, 200);

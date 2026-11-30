@@ -138,7 +138,7 @@ async function fetchGoogleRssForTerm(
     const xml = await rssResp.text();
     const itemMatches = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/gi)].slice(0, 15);
     return itemMatches
-      .map((m, idx) => {
+      .map((m, idx): WorkerNewsItem | null => {
         const block = m[1];
         const rawTitle = block.match(/<title>([\s\S]*?)<\/title>/i)?.[1] || '';
         const rawLink = block.match(/<link>([\s\S]*?)<\/link>/i)?.[1] || '';
@@ -350,7 +350,7 @@ export async function handleWorkerLiveSafetyFeed(
 
   const mapFreeNewsRows = (rows: any[], scope: NewsScope, scopeLabel: string): WorkerNewsItem[] =>
     rows
-      .map((item: any) => {
+      .map((item: any): WorkerNewsItem | null => {
         const title = String(item?.title || '').trim();
         const uuid = String(item?.uuid || '').trim();
         const ts = Date.parse(String(item?.published_at || ''));

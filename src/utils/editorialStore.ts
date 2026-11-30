@@ -193,7 +193,7 @@ const FIELD_LABELS: Record<string, string> = {
 const cloneSnapshot = (s: EditorialSnapshot): EditorialSnapshot => JSON.parse(JSON.stringify(s));
 
 const initialSnapshot: EditorialSnapshot = {
-  version: '1.1.1170',
+  version: '1.1.1249',
   sections: defaultSections,
   web: defaultWeb,
   apk: defaultApk,
@@ -207,7 +207,7 @@ const resolveAdminBearer = (override?: string): string => {
 };
 
 export const useEditorialStore = create<EditorialState>((set, get) => ({
-  version: '1.1.1170',
+  version: '1.1.1249',
   activePlatform: 'web',
   sections: cloneSnapshot(initialSnapshot).sections,
   web: cloneSnapshot(initialSnapshot).web,

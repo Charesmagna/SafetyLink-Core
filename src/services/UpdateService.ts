@@ -7,7 +7,7 @@ import { Capacitor } from '@capacitor/core';
 export const CURRENT_VERSION: string =
   (import.meta as any).env?.VITE_APP_VERSION ||
   localStorage.getItem('sl_active_version') ||
-  '1.1.1170';
+  '1.1.1249';
 
 export function isAppBinary(): boolean {
   if (typeof window === 'undefined') return false;

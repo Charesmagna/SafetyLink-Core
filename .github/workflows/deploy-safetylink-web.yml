@@ -20,6 +20,41 @@ jobs:
       - name: Install dependencies
         run: npm install
 
+      - name: Sync public/version.json with live release versions
+        run: |
+          node -e '
+            const fs = require("fs");
+            (async () => {
+              try {
+                const res = await fetch("https://safetylink-api.tshilidzi-mukwevho54.workers.dev/api/app/latest");
+                if (!res.ok) return;
+                const d = await res.json();
+                const official = String(d.version || "1.1.1249").replace(/^v/i, "");
+                const beta = String(d.betaVersion || official).replace(/^v/i, "");
+                const buildNum = parseInt(official.split(".").pop() || "1249", 10) || 1249;
+                const betaBuildNum = parseInt(beta.split(".").pop() || String(buildNum), 10) || buildNum;
+                const cur = JSON.parse(fs.readFileSync("public/version.json", "utf8"));
+                const next = {
+                  ...cur,
+                  version: official,
+                  buildNumber: buildNum,
+                  testingVersion: beta,
+                  testingBuildNumber: betaBuildNum,
+                  buildTime: d.date || new Date().toISOString(),
+                  releaseName: `SafetyLink Core v${official} (Official Stable v1)`,
+                  apkUrl: "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/v1/safetylink.apk",
+                  betaApkUrl: "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/beta/safetylink.apk",
+                  githubApkUrl: `https://github.com/Charesmagna/SafetyLink-Core/releases/download/v${official}/SafetyLink-v${official}-Signed.apk`,
+                  liveWebUrl: "https://safetylink.online"
+                };
+                fs.writeFileSync("public/version.json", JSON.stringify(next, null, 2) + "\n");
+                console.log("Synced public/version.json -> official:", official, "beta:", beta);
+              } catch (e) {
+                console.warn("Could not refresh public/version.json:", e.message);
+              }
+            })();
+          '
+
       - name: Build web app
         env:
           VITE_APP_VERSION: "1.1.${{ github.run_number }}"

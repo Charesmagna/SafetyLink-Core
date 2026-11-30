@@ -1671,7 +1671,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       return { success: true };
     }
 
-    const appVersion = localStorage.getItem('sl_active_version') || '1.1.1170';
+    const appVersion = localStorage.getItem('sl_active_version') || '1.1.1249';
     const deviceModel = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 60) : 'Android Device';
 
     // 2. Call backend /api/register (authoritative live registration)
@@ -2168,7 +2168,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 3. Server-First /api/login endpoint (sync any pending offline provisional account first so login succeeds immediately!)
     let networkReached = false;
     let backendErrorMsg = '';
-    const appVersion = localStorage.getItem('sl_active_version') || '1.1.1245';
+    const appVersion = localStorage.getItem('sl_active_version') || '1.1.1249';
     const deviceModel = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 60) : 'Android Device';
 
     try {
@@ -2526,7 +2526,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       // Exchange verified Firebase ID token with SafetyLink backend to sync user in platform DB & issue real session JWT
       let sessionToken = firebaseIdToken || '';
-      const appVersion = localStorage.getItem('sl_active_version') || '1.1.1245';
+      const appVersion = localStorage.getItem('sl_active_version') || '1.1.1249';
       const deviceModel = typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 60) : 'Android Device';
       if (firebaseIdToken) {
         try {

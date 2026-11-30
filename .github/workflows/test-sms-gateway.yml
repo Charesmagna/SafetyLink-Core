@@ -1,27 +1,111 @@
 name: Test SMSGate SMS (verified number only)
 on:
   workflow_dispatch:
+    inputs:
+      phone_number:
+        description: "Destination phone in E.164 format (default: +27680079911)"
+        required: false
+        default: "+27680079911"
+      sim_number:
+        description: "Optional SIM slot override on the gateway phone (leave blank for app default, or pick 1 or 2)"
+        required: false
+        default: ""
+        type: choice
+        options:
+          - ""
+          - "1"
+          - "2"
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - name: Send one SMS through the Rain SIM gateway
+      - name: Send and verify real handset delivery through SMSGate
         env:
           U: ${{ secrets.SMSGATE_USERNAME || secrets.SMS_GATEWAY_CLOUD_USERNAME }}
           P: ${{ secrets.SMSGATE_PASSWORD || secrets.SMS_GATEWAY_CLOUD_PASSWORD }}
           DEV_ID: ${{ secrets.SMSGATE_DEVICE_ID || secrets.SMS_GATEWAY_CLOUD_DEVICE_ID }}
+          DEFAULT_SIM: ${{ secrets.SMSGATE_SIM_NUMBER || secrets.SMS_GATEWAY_DEFAULT_SIM }}
+          INPUT_PHONE: ${{ github.event.inputs.phone_number }}
+          INPUT_SIM: ${{ github.event.inputs.sim_number }}
         run: |
+          set -euo pipefail
           if [ -z "$U" ] || [ -z "$P" ]; then
             echo "::error::Missing SMSGATE_USERNAME/SMSGATE_PASSWORD (or SMS_GATEWAY_CLOUD_USERNAME/SMS_GATEWAY_CLOUD_PASSWORD) in GitHub Secrets"
             exit 1
           fi
-          if [ -n "$DEV_ID" ]; then
-            PAYLOAD=$(printf '{"textMessage":{"text":"SafetyLink test: SMS gateway works."},"phoneNumbers":["+27680079911"],"deviceId":"%s"}' "$DEV_ID")
-          else
-            PAYLOAD='{"textMessage":{"text":"SafetyLink test: SMS gateway works."},"phoneNumbers":["+27680079911"]}'
+
+          TARGET_PHONE="${INPUT_PHONE:-+27680079911}"
+          if ! [[ "$TARGET_PHONE" =~ ^\+[0-9]{8,15}$ ]]; then
+            echo "::error::Invalid phone_number format. Expected E.164 format like +27680079911"
+            exit 1
           fi
-          curl -s -m 60 -X POST https://api.sms-gate.app/3rdparty/v1/messages \
-            -u "$U:$P" -H 'Content-Type: application/json' \
-            -d "$PAYLOAD" > out.json -w "%{http_code}" > code.txt
-          echo "::notice::HTTP $(cat code.txt): $(head -c 300 out.json)"
+
+          SIM_SLOT="${INPUT_SIM:-$DEFAULT_SIM}"
+          if [ -n "$SIM_SLOT" ] && ! [[ "$SIM_SLOT" =~ ^[12]$ ]]; then
+            echo "::error::Invalid sim_number. Expected 1, 2, or blank."
+            exit 1
+          fi
+
+          PAYLOAD=$(jq -n \
+            --arg text "SafetyLink test: SMS gateway works." \
+            --arg phone "$TARGET_PHONE" \
+            --arg devId "$DEV_ID" \
+            --arg sim "$SIM_SLOT" \
+            '{
+              textMessage: { text: $text },
+              phoneNumbers: [$phone],
+              withDeliveryReport: false,
+              ttl: 300,
+              priority: 100
+            }
+            + (if $devId != "" then { deviceId: $devId } else {} end)
+            + (if $sim != "" then { simNumber: ($sim | tonumber) } else {} end)')
+
+          HTTP_CODE=$(curl -sS -m 30 -o out.json -w "%{http_code}" \
+            -X POST "https://api.sms-gate.app/3rdparty/v1/messages" \
+            -u "$U:$P" \
+            -H 'Content-Type: application/json' \
+            -d "$PAYLOAD")
+
+          echo "Queue HTTP $HTTP_CODE: $(head -c 400 out.json)"
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::SMSGate cloud rejected the request (HTTP $HTTP_CODE)."
+            exit 1
+          fi
+
+          MSG_ID=$(jq -r '.id // .messageId // empty' out.json)
+          if [ -z "$MSG_ID" ]; then
+            echo "::error::SMSGate did not return a message id."
+            exit 1
+          fi
+          echo "Queued messageId=$MSG_ID (sim=${SIM_SLOT:-default}). Polling handset execution result..."
+
+          FINAL_STATE="Pending"
+          FINAL_ERROR=""
+          for attempt in $(seq 1 9); do
+            sleep 5
+            curl -sS -m 20 -o status.json \
+              -u "$U:$P" \
+              "https://api.sms-gate.app/3rdparty/v1/messages/$MSG_ID" || true
+            STATE=$(jq -r '.state // "Unknown"' status.json 2>/dev/null || echo "Unknown")
+            RECIP_STATE=$(jq -r '.recipients[0].state // empty' status.json 2>/dev/null || echo "")
+            RECIP_ERR=$(jq -r '.recipients[0].error // empty' status.json 2>/dev/null || echo "")
+            echo "Poll #$attempt: state=$STATE recipientState=${RECIP_STATE:-n/a} error=${RECIP_ERR:-none}"
+
+            FINAL_STATE="${RECIP_STATE:-$STATE}"
+            FINAL_ERROR="$RECIP_ERR"
+            case "$FINAL_STATE" in
+              Sent|Delivered)
+                echo "::notice::REAL HANDSET SUCCESS: messageId=$MSG_ID state=$FINAL_STATE sim=${SIM_SLOT:-default}"
+                exit 0
+                ;;
+              Failed)
+                echo "::error::HANDSET SMS FAILED: messageId=$MSG_ID error=${FINAL_ERROR:-RESULT_ERROR_GENERIC_FAILURE}. Check gateway phone SIM slot (avoid Rain data-only SIM), airtime/SMS bundle, and test SIM 1 vs SIM 2."
+                exit 1
+                ;;
+            esac
+          done
+
+          echo "::warning::Message $MSG_ID is still '$FINAL_STATE' after 45s. Gateway phone did not pick it up in time (check SMSGate PushService/FCM timeout, Private DNS/VPN, or switch SMSGate to SSE/Polling mode)."
+          exit 1

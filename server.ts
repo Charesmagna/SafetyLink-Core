@@ -430,15 +430,16 @@ app.use(cors({
     return raw.startsWith("v") || raw.startsWith("V") ? `v${raw.slice(1)}` : `v${raw}`;
   };
 
-  app.get("/api/releases/channels", async (_req, res) => {
+  app.get("/api/releases/channels", async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     const now = Date.now();
-    if (releaseChannelsCache && releaseChannelsCache.expiresAt > now) {
+    const forceRefresh = req.query?.refresh === "1" || req.query?.refresh === "true";
+    if (!forceRefresh && releaseChannelsCache && releaseChannelsCache.expiresAt > now) {
       return res.json(releaseChannelsCache.payload);
     }
 
     // Read local public/version.json as baseline fallback
-    let localVersion = "v1.1.1247";
+    let localVersion = "v1.1.1249";
     let localBuildTime = new Date().toISOString();
     let localApkUrl = "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk";
     try {
@@ -452,13 +453,13 @@ app.use(cors({
 
     let stableTag = localVersion;
     let stablePublishedAt = localBuildTime;
-    let stableSizeMb = 105.2;
+    let stableSizeMb = 107.8;
     let stableGithubUrl = `https://github.com/Charesmagna/SafetyLink-Core/releases/download/${localVersion}/SafetyLink-${localVersion}-Signed.apk`;
     let testingTag = localVersion;
     let testingPublishedAt = localBuildTime;
     let testingGithubUrl = stableGithubUrl;
-    let exeTag = "v1.1.750";
-    let exeUrl = "https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.750/SafetyLink.Setup.1.1.750.exe";
+    let exeTag = "v1.1.754";
+    let exeUrl = "https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.754/SafetyLink.Setup.1.1.754.exe";
     let recentReleases: Array<{ tag: string; buildNumber: number | null; channel: string; publishedAt: string; sizeMb: number | null; apkUrl: string; prerelease: boolean }> = [];
 
     const ghToken = String(process.env.GITHUB_TOKEN || process.env.GITHUB_PAT || "").trim();
@@ -548,8 +549,13 @@ app.use(cors({
       const workerBeta = wv?.betaVersion || wv?.beta?.version;
       if (workerBeta) {
         hasWorkerBeta = true;
-        testingTag = normalizeTag(workerBeta, testingTag);
-        if (wv.beta?.updatedAt) testingPublishedAt = String(wv.beta.updatedAt);
+        const wBeta = normalizeTag(workerBeta, testingTag);
+        const wBetaBuild = extractBuildCode(wBeta) || 0;
+        const gBetaBuild = foundGhTesting ? (extractBuildCode(testingTag) || 0) : 0;
+        if (!foundGhTesting || wBetaBuild >= gBetaBuild) {
+          testingTag = wBeta;
+          if (wv.beta?.updatedAt) testingPublishedAt = String(wv.beta.updatedAt);
+        }
       }
     }
 
@@ -921,10 +927,10 @@ app.use(cors({
       console.warn("Error reading version.json:", e);
     }
     res.json({
-      version: "1.1.935",
-      buildTime: "2026-10-01T09:16:48Z",
-      releaseName: "SafetyLink Core v1.1.935",
-      apkUrl: "https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.935/SafetyLink-v1.1.935-Signed.apk",
+      version: "1.1.1249",
+      buildTime: "2026-11-29T08:44:53Z",
+      releaseName: "SafetyLink Core v1.1.1249",
+      apkUrl: "https://github.com/Charesmagna/SafetyLink-Core/releases/download/v1.1.1249/SafetyLink-v1.1.1249-Signed.apk",
       liveWebUrl: "https://safetylink.online",
       isLiveUpdateAvailable: true
     });
@@ -961,12 +967,12 @@ app.use(cors({
   };
 
   const bumpPatchVersion = (v?: string): string => {
-    const clean = String(v || "1.1.1170").replace(/^v/i, "").trim();
+    const clean = String(v || "1.1.1249").replace(/^v/i, "").trim();
     const parts = clean.split(".").map((p) => parseInt(p, 10));
     if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) {
       return `${parts[0]}.${parts[1]}.${parts[2] + 1}`;
     }
-    return "1.1.1171";
+    return "1.1.1250";
   };
 
   const publishEditorialFilesToGithub = async (
@@ -1099,7 +1105,7 @@ app.use(cors({
       const now = new Date().toISOString();
       const body = req.body && typeof req.body === "object" ? req.body : {};
       const persistedPayload = {
-        version: String(body.version || "1.1.1170"),
+        version: String(body.version || "1.1.1249"),
         updatedAt: now,
         activePlatform: body.activePlatform || "web",
         publishedChannels: body.publishedChannels || { web: true, apk: true, exe: true, worker: false },
@@ -1144,7 +1150,18 @@ app.use(cors({
         return res.status(400).json({ success: false, error: "Select at least one target publish channel (Website, APK, EXE, or Worker)." });
       }
 
-      const targetVersion = bumpPatchVersion(version || state?.version || "1.1.1170");
+      let baseVersion = String(version || state?.version || "1.1.1249").replace(/^v/i, "").trim();
+      try {
+        const vf = path.join(process.cwd(), "public", "version.json");
+        if (fs.existsSync(vf)) {
+          const cur = JSON.parse(fs.readFileSync(vf, "utf-8"));
+          const curVer = String(cur?.version || "").replace(/^v/i, "").trim();
+          const curBuild = extractBuildCode(curVer) || 0;
+          const reqBuild = extractBuildCode(baseVersion) || 0;
+          if (curBuild > reqBuild) baseVersion = curVer;
+        }
+      } catch {}
+      const targetVersion = bumpPatchVersion(baseVersion);
       const now = new Date().toISOString();
       const notes = String(releaseNotes || "Platform configuration update via Edit Environment").trim().slice(0, 160);
 
@@ -4584,6 +4601,7 @@ Rules:
     if (base.startsWith(".env.") && base !== ".env.example") return false;
     if (base.startsWith(".dev.vars") && base !== ".dev.vars.example") return false;
     if (/^(local\.properties|keystore\.properties|debug\.keystore|job_log\.txt)$/i.test(base)) return false;
+    if (/^Screenshot_\d+.*\.(png|jpg|jpeg|webp)$/i.test(base)) return false;
     if (/\.(db|db-shm|db-wal|sqlite|sqlite3|log|zip|apk|aab|keystore|jks|pem|key|p12|pfx)$/i.test(base)) return false;
     if (/(service-account|adminsdk|safetylink-99e56-).*\.json$/i.test(base)) return false;
     return true;
@@ -4977,7 +4995,13 @@ Rules:
         // Optional audit table
       }
 
-      if (reqChannels?.worker) {
+      const pushedWorkerTriggerFile = filesToPublish.some(
+        (f) =>
+          f.path.startsWith("worker/") ||
+          f.path === "src/utils/crimeHotspots.ts" ||
+          f.path === ".github/workflows/deploy-worker.yml"
+      );
+      if (reqChannels?.worker && (targetBranch === "beta" || !pushedWorkerTriggerFile)) {
         await githubApiFetch(token, `/actions/workflows/deploy-worker.yml/dispatches`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -5038,6 +5062,300 @@ Rules:
       return res.status(allOk ? 200 : 207).json({ ok: allOk, branch: targetBranch, results });
     } catch (e: any) {
       return res.status(500).json({ ok: false, error: e?.message || "Workflow dispatch failed" });
+    }
+  });
+
+  // Super Admin: Deployment Pipeline Status, Environment Comparison (Main vs Beta) & Build Step Logs
+  const githubReadFetch = async (apiPath: string) => {
+    const token = getServerGithubToken();
+    const headers: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "SafetyLink-Deployment-Monitor",
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    return fetch(`https://api.github.com/repos/${GH_PUBLISH_OWNER}/${GH_PUBLISH_REPO}${apiPath}`, {
+      headers,
+      signal: AbortSignal.timeout(9000),
+    });
+  };
+
+  const safeGithubHtmlUrl = (raw: unknown): string => {
+    const s = String(raw || "").trim();
+    return s.startsWith(`https://github.com/${GH_PUBLISH_OWNER}/${GH_PUBLISH_REPO}/`) ? s : `https://github.com/${GH_PUBLISH_OWNER}/${GH_PUBLISH_REPO}/actions`;
+  };
+
+  app.get("/api/admin/deployments/status", superAdminMiddleware, async (req: any, res: any) => {
+    try {
+      const rawBranch = String(req.query?.branch || "all").trim().toLowerCase();
+      const branchFilter: "all" | "main" | "beta" =
+        rawBranch === "main" ? "main" : rawBranch === "beta" ? "beta" : "all";
+      const parsedPerPage = parseInt(String(req.query?.perPage || "25"), 10);
+      const perPage = Number.isFinite(parsedPerPage) ? Math.min(40, Math.max(5, parsedPerPage)) : 25;
+
+      const runsPath =
+        branchFilter === "all"
+          ? `/actions/runs?per_page=${perPage}`
+          : `/actions/runs?branch=${encodeURIComponent(branchFilter)}&per_page=${perPage}`;
+
+      const [runsRes, mainBranchRes, betaBranchRes, releasesRes, workerLatestRes] = await Promise.allSettled([
+        githubReadFetch(runsPath),
+        githubReadFetch("/branches/main"),
+        githubReadFetch("/branches/beta"),
+        githubReadFetch("/releases?per_page=10"),
+        fetch("https://safetylink-api.tshilidzi-mukwevho54.workers.dev/api/app/latest", {
+          signal: AbortSignal.timeout(6000),
+        }),
+      ]);
+
+      const runsJson: any =
+        runsRes.status === "fulfilled" && runsRes.value.ok
+          ? await runsRes.value.json().catch(() => null)
+          : null;
+      const runsError =
+        runsRes.status === "fulfilled" && !runsRes.value.ok
+          ? `GitHub Actions API returned HTTP ${runsRes.value.status}`
+          : runsRes.status === "rejected"
+          ? "Unable to reach GitHub Actions API"
+          : null;
+
+      const mainBranchJson: any =
+        mainBranchRes.status === "fulfilled" && mainBranchRes.value.ok
+          ? await mainBranchRes.value.json().catch(() => null)
+          : null;
+      const betaBranchJson: any =
+        betaBranchRes.status === "fulfilled" && betaBranchRes.value.ok
+          ? await betaBranchRes.value.json().catch(() => null)
+          : null;
+      const releasesJson: any =
+        releasesRes.status === "fulfilled" && releasesRes.value.ok
+          ? await releasesRes.value.json().catch(() => null)
+          : null;
+      const workerLatest: any =
+        workerLatestRes.status === "fulfilled" && workerLatestRes.value.ok
+          ? await workerLatestRes.value.json().catch(() => null)
+          : null;
+
+      const normalizeVer = (v?: string | null, fallback = "v1.1.0"): string => {
+        const s = String(v || "").trim();
+        if (!s) return fallback;
+        return s.startsWith("v") || s.startsWith("V") ? `v${s.slice(1)}` : `v${s}`;
+      };
+      const extractBuildNum = (v?: string | null): number | null => {
+        const m = String(v || "").match(/(\d+)\s*$/);
+        return m ? parseInt(m[1], 10) : null;
+      };
+
+      let mainVersion = normalizeVer(workerLatest?.version || workerLatest?.v1?.version, "v1.1.0");
+      let betaVersion = normalizeVer(workerLatest?.betaVersion || workerLatest?.beta?.version || mainVersion, mainVersion);
+      let mainSizeMb: number | null =
+        typeof workerLatest?.size === "number" ? Math.round((workerLatest.size / (1024 * 1024)) * 10) / 10 : null;
+      let betaSizeMb: number | null =
+        typeof workerLatest?.beta?.size === "number"
+          ? Math.round((workerLatest.beta.size / (1024 * 1024)) * 10) / 10
+          : mainSizeMb;
+      let mainPublishedAt = String(workerLatest?.date || "");
+      let betaPublishedAt = String(workerLatest?.beta?.date || mainPublishedAt);
+
+      if (Array.isArray(releasesJson)) {
+        let foundMainRel = false;
+        let foundBetaRel = false;
+        for (const rel of releasesJson) {
+          if (!rel || rel.draft || !Array.isArray(rel.assets)) continue;
+          const apk = rel.assets.find((a: any) => typeof a?.name === "string" && a.name.toLowerCase().endsWith(".apk"));
+          if (!apk) continue;
+          const tag = normalizeVer(rel.tag_name, mainVersion);
+          const relBuild = extractBuildNum(tag) || 0;
+          const isPre = Boolean(rel.prerelease) || /beta|rc|alpha|test/i.test(tag);
+          const sizeMb = typeof apk.size === "number" ? Math.round((apk.size / (1024 * 1024)) * 10) / 10 : null;
+          if (!isPre && !foundMainRel) {
+            foundMainRel = true;
+            const curMainBuild = extractBuildNum(mainVersion) || 0;
+            if (relBuild > curMainBuild || !workerLatest?.version) {
+              mainVersion = tag;
+              mainPublishedAt = String(rel.published_at || mainPublishedAt);
+              if (sizeMb !== null) mainSizeMb = sizeMb;
+            } else {
+              if (!mainPublishedAt) mainPublishedAt = String(rel.published_at || "");
+              if (mainSizeMb === null && sizeMb !== null) mainSizeMb = sizeMb;
+            }
+          }
+          if (isPre && !foundBetaRel) {
+            foundBetaRel = true;
+            const curBetaBuild = extractBuildNum(betaVersion) || 0;
+            if (relBuild > curBetaBuild || !workerLatest?.betaVersion) {
+              betaVersion = tag;
+              betaPublishedAt = String(rel.published_at || betaPublishedAt);
+              if (sizeMb !== null) betaSizeMb = sizeMb;
+            } else {
+              if (!betaPublishedAt) betaPublishedAt = String(rel.published_at || "");
+              if (betaSizeMb === null && sizeMb !== null) betaSizeMb = sizeMb;
+            }
+          }
+        }
+      }
+
+      const rawRuns: any[] = Array.isArray(runsJson?.workflow_runs) ? runsJson.workflow_runs : [];
+      const runs = rawRuns.map((run: any) => {
+        const branch = String(run?.head_branch || "main");
+        const startedMs = Date.parse(String(run?.run_started_at || run?.created_at || ""));
+        const updatedMs = Date.parse(String(run?.updated_at || ""));
+        const durationSeconds =
+          Number.isFinite(startedMs) && Number.isFinite(updatedMs) && updatedMs >= startedMs
+            ? Math.round((updatedMs - startedMs) / 1000)
+            : null;
+        return {
+          id: Number(run?.id) || 0,
+          runNumber: Number(run?.run_number) || 0,
+          workflowName: String(run?.name || "Workflow"),
+          displayTitle: String(run?.display_title || run?.head_commit?.message || "").split("\n")[0].slice(0, 140),
+          branch,
+          environment: branch === "beta" ? "Beta" : branch === "main" || branch === "master" ? "Main" : branch,
+          event: String(run?.event || "push"),
+          status: String(run?.status || "unknown"),
+          conclusion: run?.conclusion ? String(run.conclusion) : null,
+          commitSha: String(run?.head_sha || "").slice(0, 7),
+          actor: String(run?.triggering_actor?.login || run?.actor?.login || "automation"),
+          createdAt: String(run?.created_at || ""),
+          updatedAt: String(run?.updated_at || ""),
+          durationSeconds,
+          htmlUrl: safeGithubHtmlUrl(run?.html_url),
+        };
+      });
+
+      const completedRuns = runs.filter((r) => r.status === "completed");
+      const successCount = completedRuns.filter((r) => r.conclusion === "success").length;
+      const failureCount = completedRuns.filter(
+        (r) => r.conclusion === "failure" || r.conclusion === "timed_out" || r.conclusion === "startup_failure"
+      ).length;
+      const cancelledCount = completedRuns.filter((r) => r.conclusion === "cancelled" || r.conclusion === "skipped").length;
+      const inProgressCount = runs.filter((r) => r.status === "in_progress" || r.status === "queued" || r.status === "waiting").length;
+      const scoredTotal = successCount + failureCount;
+      const successRatePct = scoredTotal > 0 ? Math.round((successCount / scoredTotal) * 1000) / 10 : null;
+      const timedRuns = completedRuns.filter((r) => typeof r.durationSeconds === "number" && r.durationSeconds > 0);
+      const avgDurationSeconds =
+        timedRuns.length > 0
+          ? Math.round(timedRuns.reduce((sum, r) => sum + (r.durationSeconds || 0), 0) / timedRuns.length)
+          : null;
+
+      const latestMainRun = runs.find((r) => r.branch === "main" || r.branch === "master") || null;
+      const latestBetaRun = runs.find((r) => r.branch === "beta") || null;
+
+      const mainHeadSha = String(mainBranchJson?.commit?.sha || "").slice(0, 7);
+      const betaHeadSha = String(betaBranchJson?.commit?.sha || "").slice(0, 7);
+      const mainBuildNum = extractBuildNum(mainVersion);
+      const betaBuildNum = extractBuildNum(betaVersion);
+
+      return res.json({
+        ok: true,
+        fetchedAt: new Date().toISOString(),
+        repo: `${GH_PUBLISH_OWNER}/${GH_PUBLISH_REPO}`,
+        tokenAuthenticated: Boolean(getServerGithubToken()),
+        activeEnvironment: branchFilter,
+        warning: runsError,
+        environments: {
+          main: {
+            label: "Main (Official v1)",
+            branch: "main",
+            version: mainVersion,
+            buildNumber: mainBuildNum,
+            headSha: mainHeadSha || latestMainRun?.commitSha || "—",
+            headMessage: String(mainBranchJson?.commit?.commit?.message || "").split("\n")[0].slice(0, 120),
+            headDate: String(mainBranchJson?.commit?.commit?.author?.date || mainPublishedAt || ""),
+            publishedAt: mainPublishedAt,
+            sizeMb: mainSizeMb,
+            apkUrl: "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk",
+            lastRunStatus: latestMainRun?.status || null,
+            lastRunConclusion: latestMainRun?.conclusion || null,
+            lastWorkflow: latestMainRun?.workflowName || null,
+          },
+          beta: {
+            label: "Beta (Testing Track)",
+            branch: "beta",
+            version: betaVersion,
+            buildNumber: betaBuildNum,
+            headSha: betaHeadSha || latestBetaRun?.commitSha || "—",
+            headMessage: String(betaBranchJson?.commit?.commit?.message || "").split("\n")[0].slice(0, 120),
+            headDate: String(betaBranchJson?.commit?.commit?.author?.date || betaPublishedAt || ""),
+            publishedAt: betaPublishedAt,
+            sizeMb: betaSizeMb,
+            apkUrl: "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/beta/safetylink.apk",
+            lastRunStatus: latestBetaRun?.status || null,
+            lastRunConclusion: latestBetaRun?.conclusion || null,
+            lastWorkflow: latestBetaRun?.workflowName || null,
+            sameBuildAsMain: mainVersion.toLowerCase() === betaVersion.toLowerCase(),
+            branchBehindMain: Boolean(mainHeadSha && betaHeadSha && mainHeadSha !== betaHeadSha),
+          },
+        },
+        summary: {
+          totalRuns: runs.length,
+          successCount,
+          failureCount,
+          cancelledCount,
+          inProgressCount,
+          successRatePct,
+          avgDurationSeconds,
+        },
+        runs,
+      });
+    } catch (e: any) {
+      return res.status(500).json({ ok: false, error: e?.message || "Failed to query deployment pipeline status" });
+    }
+  });
+
+  app.get("/api/admin/deployments/runs/:runId/jobs", superAdminMiddleware, async (req: any, res: any) => {
+    try {
+      const runId = String(req.params?.runId || "").trim();
+      if (!/^\d{1,20}$/.test(runId)) {
+        return res.status(400).json({ ok: false, error: "Invalid pipeline run ID." });
+      }
+      const jobsRes = await githubReadFetch(`/actions/runs/${runId}/jobs?per_page=30`);
+      if (!jobsRes.ok) {
+        return res.status(jobsRes.status === 404 ? 404 : 502).json({
+          ok: false,
+          error: `Could not fetch pipeline job logs (HTTP ${jobsRes.status})`,
+        });
+      }
+      const jobsJson: any = await jobsRes.json().catch(() => ({}));
+      const rawJobs: any[] = Array.isArray(jobsJson?.jobs) ? jobsJson.jobs : [];
+      const jobs = rawJobs.map((job: any) => {
+        const sMs = Date.parse(String(job?.started_at || ""));
+        const cMs = Date.parse(String(job?.completed_at || ""));
+        const durationSeconds =
+          Number.isFinite(sMs) && Number.isFinite(cMs) && cMs >= sMs ? Math.round((cMs - sMs) / 1000) : null;
+        const steps = Array.isArray(job?.steps)
+          ? job.steps.map((st: any) => {
+              const ss = Date.parse(String(st?.started_at || ""));
+              const sc = Date.parse(String(st?.completed_at || ""));
+              const stepSec = Number.isFinite(ss) && Number.isFinite(sc) && sc >= ss ? Math.round((sc - ss) / 1000) : null;
+              return {
+                number: Number(st?.number) || 0,
+                name: String(st?.name || "Step"),
+                status: String(st?.status || "unknown"),
+                conclusion: st?.conclusion ? String(st.conclusion) : null,
+                durationSeconds: stepSec,
+              };
+            })
+          : [];
+        return {
+          id: Number(job?.id) || 0,
+          name: String(job?.name || "Job"),
+          runnerName: String(job?.runner_name || job?.labels?.[0] || "ubuntu-latest"),
+          status: String(job?.status || "unknown"),
+          conclusion: job?.conclusion ? String(job.conclusion) : null,
+          startedAt: String(job?.started_at || ""),
+          completedAt: String(job?.completed_at || ""),
+          durationSeconds,
+          htmlUrl: safeGithubHtmlUrl(job?.html_url),
+          steps,
+        };
+      });
+
+      return res.json({ ok: true, runId, jobs });
+    } catch (e: any) {
+      return res.status(500).json({ ok: false, error: e?.message || "Failed to load pipeline job steps" });
     }
   });
 
@@ -5527,7 +5845,7 @@ Rules:
           phone: u.phone || '',
           role: u.role || 'Community Member',
           status: u.status || 'active',
-          app_version: u.app_version || '1.1.1245',
+          app_version: u.app_version || '1.1.1249',
           device_model: u.device_model || '',
           last_seen: u.last_seen || (u.created_at ? new Date(u.created_at).getTime() : Date.now()),
           lat: u.lat ?? null,

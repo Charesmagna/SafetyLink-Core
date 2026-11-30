@@ -90,10 +90,6 @@ function decodeBase64ToBytes(b64Input: string): Uint8Array | null {
       for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
       return out;
     }
-    if (typeof Buffer !== 'undefined') {
-      const buf = Buffer.from(normalized, 'base64');
-      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-    }
     return null;
   } catch {
     return null;
