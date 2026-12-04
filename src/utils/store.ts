@@ -3357,6 +3357,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ activeSOSState: 'ACQUIRING_GPS', panicCountdown: null });
     get().addAuditLog('SECURITY', 'SEVERE', isDemo ? 'Demo Panic Triggered [SIMULATED]' : 'Panic Triggered', description || '');
 
+    // Immediately trigger Kleva AI hands-free voice when a non-covert alert is triggered
+    const isCovertSilent = /duress|covert|silent/i.test(description || '');
+    if (!isCovertSilent && get().dispatchSettings.aiCheckInEnabled !== false) {
+      import('./localKlevaResponder')
+        .then(({ unlockWebAudioAndSpeech }) => unlockWebAudioAndSpeech())
+        .catch(() => {});
+      get().scheduleAiCheckIn();
+      if (!get().showLizzyPopup) {
+        get().setShowLizzyPopup(true);
+      }
+    }
+
     // 1. Canonical Native Android Path: delegate execution exclusively to PanicService -> EmergencyService.
     // The UI NEVER asserts DISPATCHED here; it waits for real native DispatchResult via onPanicStatusChange.
     const isNativeApp = Capacitor.isNativePlatform();
@@ -3375,10 +3387,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           countdownSeconds: typeof get().sosCountdownDuration === 'number' ? get().sosCountdownDuration : 10,
         });
         get().addAuditLog(
-          'SECURITY',
+          'DISPATCH',
           'SEVERE',
           'Canonical Native PanicService Engaged',
-          `Native status: ${res.status}`
+          `Native status: ${res.status} · Channels armed (FCM/SMS/USSD/Call)`
         );
         return;
       } catch (e) {
@@ -3491,22 +3503,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       }));
       setStoredJSON('sl_panic_events', get().panicEvents);
 
-      // Schedule follow-up check-in AND immediately launch Kleva hands-free "Are you okay?" check-in
-      get().scheduleAiCheckIn();
-      if (get().dispatchSettings.aiCheckInEnabled !== false) {
-        setTimeout(() => {
-          const latest = get();
-          if (latest.activeSOSState !== 'IDLE' && !latest.showLizzyPopup) {
-            latest.setShowLizzyPopup(true);
-          }
-        }, 2500);
+      // Ensure follow-up check-in is scheduled and Kleva AI voice is open immediately
+      if (!isCovertSilent) {
+        get().scheduleAiCheckIn();
+        if (get().dispatchSettings.aiCheckInEnabled !== false && !get().showLizzyPopup) {
+          get().setShowLizzyPopup(true);
+        }
       }
 
       if (isDemo) {
         get().addAuditLog('SECURITY', 'SEVERE', 'Demo Panic Dispatched [SIMULATED]', `${incidentId}: Simulation completed.`);
         get().addToast('DEMO BROADCAST SIMULATED: Distress drill completed.', 'info');
       } else {
-        get().addAuditLog('SECURITY', 'SEVERE', 'Panic Dispatched (Web)', `${incidentId}: Synced to Organization ${effectiveTargetOrg}.`);
+        get().addAuditLog('DISPATCH', 'SEVERE', 'Panic Dispatched (Web)', `${incidentId}: Synced to Organization ${effectiveTargetOrg}.`);
         get().addToast(`Emergency alert synced to ${effectiveTargetOrg} server`, 'success');
       }
     } else {
@@ -3519,16 +3528,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         localOfflineQueue: nextQueue
       });
       setStoredJSON('sl_offline_queue', nextQueue);
-      get().scheduleAiCheckIn();
-      if (get().dispatchSettings.aiCheckInEnabled !== false) {
-        setTimeout(() => {
-          const latest = get();
-          if (latest.activeSOSState !== 'IDLE' && !latest.showLizzyPopup) {
-            latest.setShowLizzyPopup(true);
-          }
-        }, 2500);
+      if (!isCovertSilent) {
+        get().scheduleAiCheckIn();
+        if (get().dispatchSettings.aiCheckInEnabled !== false && !get().showLizzyPopup) {
+          get().setShowLizzyPopup(true);
+        }
       }
-      get().addAuditLog('SECURITY', 'SEVERE', 'Offline Dispatch Queued', `${incidentId}: Queued locally for sync on reconnect.`);
+      get().addAuditLog('DISPATCH', 'SEVERE', 'Offline Dispatch Queued', `${incidentId}: Queued locally for sync on reconnect.`);
       get().addToast('Server unreachable. Incident queued offline and will sync automatically when online.', 'warn');
     }
   },

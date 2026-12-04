@@ -6,6 +6,7 @@ import { Capacitor } from '@capacitor/core';
 // "ring my tag" locate feature. This is NOT used to identify the button
 // press channel -- that's discovered dynamically per device, see below.
 export const IMMEDIATE_ALERT_SERVICE_UUID = '00001802-0000-1000-8000-00805f9b34fb';
+export const LINK_LOSS_SERVICE_UUID = '00001803-0000-1000-8000-00805f9b34fb';
 export const ALERT_LEVEL_CHARACTERISTIC_UUID = '00002a06-0000-1000-8000-00805f9b34fb';
 
 // Standard characteristics known NOT to be a button-press channel, even
@@ -32,28 +33,47 @@ export interface BoundTrigger {
 let initialized = false;
 const connectedDeviceIds = new Set<string>();
 const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const keepaliveTimers = new Map<string, ReturnType<typeof setInterval>>();
 
-// Samsung/Android aggressively kills BLE connections when app is backgrounded.
-// This sends a harmless read every 20s to keep the connection alive.
-function startKeepalive(deviceId: string, trigger: BoundTrigger) {
-  stopKeepalive(deviceId);
-  const iv = setInterval(async () => {
-    try {
-      await BleClient.read(deviceId, trigger.serviceUuid, trigger.characteristicUuid);
-    } catch {
-      // connection dropped — the onDisconnect callback will handle reconnect
+/**
+ * Battery-saver helper for CR2032 iTAG keyfobs:
+ * - Writes 0x00 (No Alert) to Link Loss (0x1803/0x2A06) & Immediate Alert (0x1802/0x2A06)
+ *   so the piezo buzzer never drains the coin cell on Bluetooth sleep or disconnect.
+ * - Requests low-power connection priority if supported by the plugin/OS.
+ */
+async function applyLowPowerTagProfile(deviceId: string): Promise<void> {
+  try {
+    await BleClient.write(
+      deviceId,
+      LINK_LOSS_SERVICE_UUID,
+      ALERT_LEVEL_CHARACTERISTIC_UUID,
+      numbersToDataView([0])
+    );
+  } catch {
+    // Not all tags expose Link Loss service
+  }
+  try {
+    await BleClient.writeWithoutResponse(
+      deviceId,
+      IMMEDIATE_ALERT_SERVICE_UUID,
+      ALERT_LEVEL_CHARACTERISTIC_UUID,
+      numbersToDataView([0])
+    );
+  } catch {
+    // Best effort
+  }
+  try {
+    const bleAny = BleClient as any;
+    if (typeof bleAny.requestConnectionPriority === 'function') {
+      // 2 = CONNECTION_PRIORITY_LOW_POWER on Android
+      await bleAny.requestConnectionPriority(deviceId, 2);
     }
-  }, 60_000);
-  keepaliveTimers.set(deviceId, iv);
+  } catch {
+    // Optional API depending on plugin version
+  }
 }
 
-function stopKeepalive(deviceId: string) {
-  const iv = keepaliveTimers.get(deviceId);
-  if (iv) { clearInterval(iv); keepaliveTimers.delete(deviceId); }
-}
-
-// Auto-reconnect with exponential backoff (1s → 2s → 4s → … → 60s max)
+// Gentle auto-reconnect with exponential backoff (5s -> 10s -> 20s -> 40s -> 60s max)
+// Never polls the tag with active GATT reads while connected (which drains CR2032 coin cells).
 export function scheduleReconnect(
   deviceId: string,
   trigger: BoundTrigger,
@@ -61,7 +81,7 @@ export function scheduleReconnect(
   onDisconnect: () => void,
   attempt = 0
 ) {
-  const delay = Math.min(1000 * Math.pow(2, attempt), 60_000);
+  const delay = Math.min(5000 * Math.pow(2, Math.min(attempt, 4)), 60_000);
   const t = setTimeout(async () => {
     reconnectTimers.delete(deviceId);
     try {
@@ -69,10 +89,9 @@ export function scheduleReconnect(
         onDisconnect();
         scheduleReconnect(deviceId, trigger, onButtonPress, onDisconnect, 0);
       });
-      startKeepalive(deviceId, trigger);
-      console.log(`[BleService] Reconnected to ${deviceId}`);
+      console.log(`[BleService] Reconnected to ${deviceId} (low-power profile)`);
     } catch {
-      console.warn(`[BleService] Reconnect attempt ${attempt + 1} failed — retrying in ${delay * 2}ms`);
+      console.warn(`[BleService] Reconnect attempt ${attempt + 1} failed — retrying in ${Math.min(delay * 2, 60_000)}ms`);
       scheduleReconnect(deviceId, trigger, onButtonPress, onDisconnect, attempt + 1);
     }
   }, delay);
@@ -291,7 +310,6 @@ export async function subscribeToKnownTrigger(
     onDisconnect();
   });
   connectedDeviceIds.add(deviceId);
-  startKeepalive(deviceId, trigger);
 
   await BleClient.startNotifications(
     deviceId,
@@ -318,10 +336,12 @@ export async function subscribeToKnownTrigger(
       }
     }
   );
+
+  // Engage low-power profile & silence Link Loss buzzer after notification subscription completes
+  await applyLowPowerTagProfile(deviceId);
 }
 
 export async function disconnectDevice(deviceId: string, trigger?: BoundTrigger): Promise<void> {
-  stopKeepalive(deviceId);
   const rt = reconnectTimers.get(deviceId);
   if (rt) { clearTimeout(rt); reconnectTimers.delete(deviceId); }
   if (!connectedDeviceIds.has(deviceId)) return;

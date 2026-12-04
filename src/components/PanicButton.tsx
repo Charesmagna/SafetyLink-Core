@@ -83,6 +83,9 @@ export const PanicButton: React.FC = () => {
   const startHolding = (e: React.MouseEvent | React.TouchEvent) => {
     e.preventDefault();
     if (activeSOSState !== 'IDLE') return;
+    import('../utils/localKlevaResponder')
+      .then(({ unlockWebAudioAndSpeech }) => unlockWebAudioAndSpeech())
+      .catch(() => {});
     setIsHolding(true);
     setHoldProgress(0);
 

@@ -65,12 +65,7 @@ const LiveCameraFeed = lazy(() => import('./components/LiveCameraFeed').then(m =
 const SafetyFeed = lazy(() => import('./components/SafetyFeed').then(m => ({ default: m.SafetyFeed })));
 const SafetyIntelToolkit = lazy(() => import('./components/SafetyIntelToolkit').then(m => ({ default: m.SafetyIntelToolkit })));
 const SecurityPinHub = lazy(() => import('./components/SecurityPinHub').then(m => ({ default: m.SecurityPinHub })));
-import qmSafetyFeedImg from './assets/images/qm_safety_feed_1795940424429.jpg';
-import qmProfileImg from './assets/images/qm_profile_1795940424647.jpg';
-import qmContactsImg from './assets/images/qm_contacts_1795940425332.jpg';
-import qmDevicesImg from './assets/images/qm_devices_1795940427506.jpg';
-import qmSafetyCheckImg from './assets/images/qm_safety_check_1795940429811.jpg';
-import qmSecurityPinImg from './assets/images/qm_security_pin_1795940429178.jpg';
+import { HomeStatusLedger } from './components/HomeStatusLedger';
 import { getR2StreamUrl } from './utils/r2Assets';
 import {
   findNearestDangerZone,
@@ -84,7 +79,17 @@ import { PrivacyNoticeModal } from './components/PrivacyNoticeModal';
 import { IncomingEmergencyRingModal } from './components/IncomingEmergencyRingModal';
 import { SLShieldLogo } from './components/SLShieldLogo';
 import { NativeDispatchService } from './services/NativeDispatchService';
-import { Camera as CameraIcon, Map as MapIcon, Settings as SettingsIcon } from 'lucide-react';
+import {
+  Bluetooth,
+  Camera as CameraIcon,
+  KeyRound,
+  Map as MapIcon,
+  Radio,
+  ScanSearch,
+  Settings as SettingsIcon,
+  User,
+  Users,
+} from 'lucide-react';
 
 const slide1 = getR2StreamUrl('Random platform background.png');
 const slide2 = getR2StreamUrl('Emergency_Response_Platform_Architecture_Overview.png');
@@ -355,8 +360,15 @@ const App: React.FC = () => {
       return;
     }
 
+    if (status === 'DISPATCHING' && store.dispatchSettings.aiCheckInEnabled !== false) {
+      unlockWebAudioAndSpeech();
+      if (!store.showLizzyPopup) {
+        store.setShowLizzyPopup(true);
+      }
+    }
+
     if (status === 'DISPATCHED' || status === 'PARTIAL_SUCCESS' || status === 'FAILED') {
-      // Schedule configurable post-panic Kleva AI voice welfare check-in on native dispatch too
+      // Schedule configurable post-panic Kleva AI voice welfare check-in and open immediately (0ms delay)
       if (status !== 'FAILED') {
         store.scheduleAiCheckIn();
         useAppStore.setState({
@@ -367,12 +379,11 @@ const App: React.FC = () => {
           },
         });
         if (store.dispatchSettings.aiCheckInEnabled !== false) {
-          window.setTimeout(() => {
-            const latest = useAppStore.getState();
-            if (!latest.showLizzyPopup) {
-              latest.setShowLizzyPopup(true);
-            }
-          }, 2500);
+          unlockWebAudioAndSpeech();
+          const latest = useAppStore.getState();
+          if (!latest.showLizzyPopup) {
+            latest.setShowLizzyPopup(true);
+          }
         }
       }
       const coords = store.userLocation || { lat: 0, lng: 0 };
@@ -1319,60 +1330,45 @@ const App: React.FC = () => {
                   </div>
                 )}
 
-                <div className="w-full bg-white/[0.04] dark:bg-slate-950/35 backdrop-blur-md border border-slate-200/60 dark:border-white/10 rounded-2xl px-3.5 py-2.5 flex items-center gap-3">
-                  <SLShieldLogo className="w-7 h-7 shrink-0" />
-                  <div className="text-left min-w-0 flex-1">
-                    <p className="text-xs font-bold text-slate-900 dark:text-slate-100 leading-snug truncate">
-                      {t('home.reassurance_title')}, {currentUser.fullName?.split(' ')[0]}
-                      {currentUser.orgCode ? ` · ${currentUser.orgCode}` : ''}
-                    </p>
-                    <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug mt-0.5 truncate">{t('home.reassurance_subtitle')}</p>
-                  </div>
-                </div>
-                
-                {/* TRANSPARENT MINIMALIST SINGLE-LINE QUICK ACTION MENU */}
-                <div className="w-full pt-1.5" data-testid="home-quick-shortcuts">
+                {/* LIVE DISPATCH, USSD/PCM & AUDIT LEDGER (Replaced static reassurance banner) */}
+                <HomeStatusLedger />
+
+                {/* MINIMALIST MODERN TECH SINGLE-LINE QUICK ACTION MENU */}
+                <div className="w-full pt-1" data-testid="home-quick-shortcuts">
                   <div className="flex items-center justify-between px-1 mb-1.5">
-                    <span className="text-[10px] font-semibold tracking-wide uppercase text-slate-600 dark:text-slate-400">Quick Menu</span>
-                    <span className="text-[10px] text-slate-500 dark:text-slate-400">Swipe</span>
+                    <span className="text-[10px] font-mono font-semibold tracking-wider uppercase text-slate-500 dark:text-slate-400">Quick Menu</span>
+                    <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500">Swipe</span>
                   </div>
-                  <div className="flex flex-nowrap items-start gap-2.5 overflow-x-auto snap-x snap-mandatory pb-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  <div className="flex flex-nowrap items-start gap-2 overflow-x-auto snap-x snap-mandatory pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                     {[
-                      { id: 'safety', img: qmSafetyFeedImg, label: 'Safety Feed', rim: 'ring-amber-400/35' },
-                      { id: 'profile', img: qmProfileImg, label: 'Profile', rim: 'ring-sky-400/35' },
-                      { id: 'contacts', img: qmContactsImg, label: 'Contacts', rim: 'ring-rose-400/35' },
-                      { id: 'ble', img: qmDevicesImg, label: 'Devices', rim: 'ring-emerald-400/35' },
-                      { id: 'safetycheck', img: qmSafetyCheckImg, label: 'SafetyCheck', rim: 'ring-cyan-400/40' },
-                      { id: 'security', img: qmSecurityPinImg, label: 'Security & PIN', rim: 'ring-violet-400/40' },
-                      { id: 'cameras', icon: <CameraIcon className="w-5 h-5 text-cyan-300" />, label: 'Cameras', rim: 'ring-cyan-400/30' },
-                      { id: 'map', icon: <MapIcon className="w-5 h-5 text-emerald-300" />, label: 'Live Map', rim: 'ring-emerald-400/30' },
-                      { id: 'settings', icon: <SettingsIcon className="w-5 h-5 text-slate-300" />, label: 'Settings', rim: 'ring-slate-400/30' },
-                    ].map((item) => (
-                      <button
-                        key={item.id}
-                        type="button"
-                        data-testid={`quick-menu-${item.id}`}
-                        onClick={() => setActiveTab(item.id as TabId)}
-                        className="snap-start shrink-0 w-[74px] min-h-[72px] bg-transparent hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.05] rounded-2xl px-1 py-1.5 flex flex-col items-center justify-start gap-1.5 active:scale-95 transition-all cursor-pointer group"
-                      >
-                        <div
-                          className={`w-12 h-12 rounded-2xl overflow-hidden flex items-center justify-center ring-1 ${item.rim} bg-gradient-to-br from-slate-900/90 via-slate-950/95 to-black/95 shadow-[0_6px_18px_rgba(0,0,0,0.35)] group-hover:scale-105 transition-transform`}
+                      { id: 'safety', icon: Radio, label: 'Safety Feed', accent: 'text-amber-500 dark:text-amber-400' },
+                      { id: 'profile', icon: User, label: 'Profile', accent: 'text-sky-600 dark:text-sky-400' },
+                      { id: 'contacts', icon: Users, label: 'Contacts', accent: 'text-rose-600 dark:text-rose-400' },
+                      { id: 'ble', icon: Bluetooth, label: 'Devices', accent: 'text-emerald-600 dark:text-emerald-400' },
+                      { id: 'safetycheck', icon: ScanSearch, label: 'SafetyCheck', accent: 'text-cyan-600 dark:text-cyan-400' },
+                      { id: 'security', icon: KeyRound, label: 'Security & PIN', accent: 'text-violet-600 dark:text-violet-400' },
+                      { id: 'cameras', icon: CameraIcon, label: 'Cameras', accent: 'text-teal-600 dark:text-teal-400' },
+                      { id: 'map', icon: MapIcon, label: 'Live Map', accent: 'text-emerald-600 dark:text-emerald-400' },
+                      { id: 'settings', icon: SettingsIcon, label: 'Settings', accent: 'text-slate-600 dark:text-slate-300' },
+                    ].map((item) => {
+                      const IconComponent = item.icon;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          data-testid={`quick-menu-${item.id}`}
+                          onClick={() => setActiveTab(item.id as TabId)}
+                          className="snap-start shrink-0 w-[68px] min-h-[64px] bg-transparent hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.04] rounded-xl px-1 py-1.5 flex flex-col items-center justify-start gap-1.5 active:scale-95 transition-all cursor-pointer group"
                         >
-                          {'img' in item && item.img ? (
-                            <img
-                              src={item.img}
-                              alt={item.label}
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            item.icon
-                          )}
-                        </div>
-                        <span className="text-[10.5px] font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap leading-tight tracking-tight">
-                          {item.label}
-                        </span>
-                      </button>
-                    ))}
+                          <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-slate-900/[0.04] dark:bg-white/[0.04] border border-slate-200/70 dark:border-white/[0.09] group-hover:border-slate-300 dark:group-hover:border-white/20 transition-colors">
+                            <IconComponent className={`w-[18px] h-[18px] ${item.accent}`} strokeWidth={1.75} />
+                          </div>
+                          <span className="text-[10px] font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap leading-tight tracking-tight">
+                            {item.label}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               </div>
@@ -1730,7 +1726,7 @@ const App: React.FC = () => {
                         : 'bg-transparent border-transparent text-slate-400 hover:bg-slate-900/40 hover:text-slate-200'
                     }`}
                   >
-                    <img src={qmSafetyCheckImg} alt="SafetyCheck" className="w-5 h-5 rounded-md object-cover shrink-0" />
+                    <ScanSearch className="w-4 h-4 text-cyan-400 shrink-0" strokeWidth={1.75} />
                     <div className="text-left">
                       <p className="text-xs font-extrabold uppercase font-display leading-none">SafetyCheck</p>
                       <p className="text-[7.5px] font-mono text-slate-500 mt-0.5">Reverse face, photo &amp; link lookup</p>
@@ -1745,7 +1741,7 @@ const App: React.FC = () => {
                         : 'bg-transparent border-transparent text-slate-400 hover:bg-slate-900/40 hover:text-slate-200'
                     }`}
                   >
-                    <img src={qmSecurityPinImg} alt="Security & PIN" className="w-5 h-5 rounded-md object-cover shrink-0" />
+                    <KeyRound className="w-4 h-4 text-violet-400 shrink-0" strokeWidth={1.75} />
                     <div className="text-left">
                       <p className="text-xs font-extrabold uppercase font-display leading-none">Security &amp; PIN</p>
                       <p className="text-[7.5px] font-mono text-slate-500 mt-0.5">Safe PIN, Duress PIN &amp; Biometrics</p>

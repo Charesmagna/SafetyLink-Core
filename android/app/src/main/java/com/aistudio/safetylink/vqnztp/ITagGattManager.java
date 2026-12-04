@@ -52,8 +52,10 @@ public final class ITagGattManager {
     // Standard non-trigger UUIDs to exclude from automatic notify fallback
     private static final UUID BATTERY_LEVEL_UUID = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb");
     private static final UUID ALERT_SERVICE_UUID = UUID.fromString("00001802-0000-1000-8000-00805f9b34fb");
+    private static final UUID LINK_LOSS_SERVICE_UUID = UUID.fromString("00001803-0000-1000-8000-00805f9b34fb");
     private static final UUID ALERT_LEVEL_CHARACTERISTIC_UUID = UUID.fromString("00002a06-0000-1000-8000-00805f9b34fb");
     private static final UUID SERVICE_CHANGED_UUID = UUID.fromString("00002a05-0000-1000-8000-00805f9b34fb");
+    private static final long SHORT_WAKELOCK_MS = 12_000L;
 
     private static volatile ITagGattManager instance;
 
@@ -287,12 +289,14 @@ public final class ITagGattManager {
                     connectedGatts.put(devAddress, gatt);
                     isReconnecting.put(devAddress, false);
                     reconnectAttempts.put(devAddress, 0);
-                    acquireWakeLock();
+                    // Only hold a short 12s wake lock during initial service discovery (never hold idle wake locks)
+                    acquireShortWakeLock();
                     saveBondedMac(appContext, devAddress);
 
                     if (hasConnectPermission(appContext)) {
                         try {
-                            gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+                            // Use BALANCED only during discovery; switch to LOW_POWER right after CCCD setup
+                            gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED);
                             gatt.discoverServices();
                         } catch (SecurityException se) {
                             Log.w(TAG, "SecurityException discovering services: " + se.getMessage());
@@ -374,28 +378,32 @@ public final class ITagGattManager {
         Set<UUID> subUuids = Collections.synchronizedSet(new HashSet<>());
         Set<UUID> seenUuids = new HashSet<>();
 
-        // 1. Prioritize standard iTAG FFE0/FFE1
+        // 1. Prioritize standard iTAG FFE0/FFE1 — if present, subscribe ONLY to it to avoid waking extra GATT traffic
+        boolean foundPrimary = false;
         BluetoothGattService primaryService = gatt.getService(SERVICE_UUID);
         if (primaryService != null) {
             BluetoothGattCharacteristic primaryChar = primaryService.getCharacteristic(CHARACTERISTIC_UUID);
             if (primaryChar != null) {
                 addSubscriptionOp(gatt, primaryChar, queue, subUuids, seenUuids);
+                foundPrimary = true;
             }
         }
 
-        // 2. Fallback: enqueue every other custom NOTIFY / INDICATE button characteristic
-        for (BluetoothGattService svc : gatt.getServices()) {
-            for (BluetoothGattCharacteristic ch : svc.getCharacteristics()) {
-                UUID uuid = ch.getUuid();
-                if (seenUuids.contains(uuid)) continue;
-                if (BATTERY_LEVEL_UUID.equals(uuid) || ALERT_LEVEL_CHARACTERISTIC_UUID.equals(uuid) || SERVICE_CHANGED_UUID.equals(uuid)) {
-                    continue;
-                }
-                int props = ch.getProperties();
-                boolean hasNotify = (props & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0;
-                boolean hasIndicate = (props & BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0;
-                if (hasNotify || hasIndicate) {
-                    addSubscriptionOp(gatt, ch, queue, subUuids, seenUuids);
+        // 2. Fallback: only scan other custom NOTIFY / INDICATE button characteristics if standard FFE0/FFE1 is absent
+        if (!foundPrimary) {
+            for (BluetoothGattService svc : gatt.getServices()) {
+                for (BluetoothGattCharacteristic ch : svc.getCharacteristics()) {
+                    UUID uuid = ch.getUuid();
+                    if (seenUuids.contains(uuid)) continue;
+                    if (BATTERY_LEVEL_UUID.equals(uuid) || ALERT_LEVEL_CHARACTERISTIC_UUID.equals(uuid) || SERVICE_CHANGED_UUID.equals(uuid)) {
+                        continue;
+                    }
+                    int props = ch.getProperties();
+                    boolean hasNotify = (props & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0;
+                    boolean hasIndicate = (props & BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0;
+                    if (hasNotify || hasIndicate) {
+                        addSubscriptionOp(gatt, ch, queue, subUuids, seenUuids);
+                    }
                 }
             }
         }
@@ -436,11 +444,18 @@ public final class ITagGattManager {
         String devAddress = gatt.getDevice().getAddress();
         if (Boolean.TRUE.equals(descriptorWriteInFlight.get(devAddress))) return;
         Queue<DescriptorWriteOp> queue = descriptorQueues.get(devAddress);
-        if (queue == null || queue.isEmpty()) return;
+        if (queue == null || queue.isEmpty()) {
+            // All CCCD subscriptions finished — engage iTAG battery-saver profile
+            applyBatterySaverProfile(gatt);
+            return;
+        }
         if (!hasConnectPermission(appContext)) return;
 
         DescriptorWriteOp op = queue.poll();
-        if (op == null) return;
+        if (op == null) {
+            applyBatterySaverProfile(gatt);
+            return;
+        }
         descriptorWriteInFlight.put(devAddress, true);
         try {
             boolean ok;
@@ -459,6 +474,67 @@ public final class ITagGattManager {
             Log.w(TAG, "Descriptor write failed on " + devAddress + ": " + e.getMessage());
             descriptorWriteInFlight.put(devAddress, false);
             handler.postDelayed(() -> writeNextDescriptor(gatt), 120);
+        }
+    }
+
+    /**
+     * Battery-Saver Profile for CR2032 iTAG keyfobs:
+     * 1. Silences Link Loss Service (0x1803/0x2A06 -> 0x00) & Immediate Alert (0x1802/0x2A06 -> 0x00)
+     *    so the piezo buzzer (~25mA) never drains the coin cell on Bluetooth sleep or disconnect.
+     * 2. Switches connection interval to CONNECTION_PRIORITY_LOW_POWER (~100-125ms + slave latency),
+     *    reducing iTAG radio duty cycle by ~10x while physical button presses still arrive in <150ms.
+     */
+    @SuppressWarnings("deprecation")
+    private void applyBatterySaverProfile(BluetoothGatt gatt) {
+        if (gatt == null || !hasConnectPermission(appContext)) return;
+        String devAddress = gatt.getDevice() != null ? gatt.getDevice().getAddress() : "";
+        try {
+            // 1. Disable Link Loss auto-beeping on disconnect/sleep (0x1803 -> 0x2A06 = 0x00)
+            BluetoothGattService linkLossSvc = gatt.getService(LINK_LOSS_SERVICE_UUID);
+            if (linkLossSvc != null) {
+                BluetoothGattCharacteristic llChar = linkLossSvc.getCharacteristic(ALERT_LEVEL_CHARACTERISTIC_UUID);
+                if (llChar != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        gatt.writeCharacteristic(llChar, new byte[]{ 0x00 }, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT);
+                    } else {
+                        llChar.setValue(new byte[]{ 0x00 });
+                        gatt.writeCharacteristic(llChar);
+                    }
+                    Log.i(TAG, "Disabled Link Loss buzzer (0x1803/0x2A06=0x00) on " + devAddress);
+                }
+            }
+
+            // 2. Ensure Immediate Alert buzzer is silent (0x1802 -> 0x2A06 = 0x00)
+            handler.postDelayed(() -> {
+                try {
+                    if (!connectedGatts.containsKey(devAddress) || !hasConnectPermission(appContext)) return;
+                    BluetoothGattService alertSvc = gatt.getService(ALERT_SERVICE_UUID);
+                    if (alertSvc != null) {
+                        BluetoothGattCharacteristic alertChar = alertSvc.getCharacteristic(ALERT_LEVEL_CHARACTERISTIC_UUID);
+                        if (alertChar != null) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                gatt.writeCharacteristic(alertChar, new byte[]{ 0x00 }, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+                            } else {
+                                alertChar.setValue(new byte[]{ 0x00 });
+                                gatt.writeCharacteristic(alertChar);
+                            }
+                        }
+                    }
+                    // 3. Drop connection interval to LOW_POWER to maximize CR2032 lifespan
+                    gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_LOW_POWER);
+                    Log.i(TAG, "Applied CONNECTION_PRIORITY_LOW_POWER battery-saver profile on " + devAddress);
+                } catch (Exception e) {
+                    Log.w(TAG, "Battery saver post-step note on " + devAddress + ": " + e.getMessage());
+                } finally {
+                    releaseWakeLock();
+                }
+            }, 350);
+        } catch (Exception e) {
+            Log.w(TAG, "applyBatterySaverProfile note: " + e.getMessage());
+            try {
+                gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_LOW_POWER);
+            } catch (Exception ignored) {}
+            releaseWakeLock();
         }
     }
 
@@ -495,7 +571,7 @@ public final class ITagGattManager {
         lastAcceptedPressMs.put(key, now);
 
         Log.i(TAG, "Accepted iTAG press on " + devAddress + " char=" + charUuid + " byte=" + byteVal);
-        acquireWakeLock();
+        acquireShortWakeLock();
 
         // Execute canonical native pattern detection & PanicService pipeline directly
         ButtonPatternDetector.onPress(appContext, devAddress);
@@ -513,8 +589,9 @@ public final class ITagGattManager {
         final int attempts = (attemptsObj == null) ? 0 : attemptsObj;
         reconnectAttempts.put(address, attempts + 1);
 
-        long delay = Math.min(2000L * Math.min(attempts + 1, 12), 25000L);
-        Log.i(TAG, "Scheduling headless auto-reconnect to " + address + " (attempt " + (attempts + 1) + ") in " + delay + "ms");
+        // Gentle exponential backoff (5s, 10s, 20s, 40s, capped at 60s) to protect CR2032 & phone radio
+        long delay = Math.min(5000L * (1L << Math.min(attempts, 4)), 60000L);
+        Log.i(TAG, "Scheduling low-power auto-reconnect to " + address + " (attempt " + (attempts + 1) + ") in " + delay + "ms");
 
         handler.postDelayed(() -> {
             isReconnecting.put(address, false);
@@ -543,16 +620,17 @@ public final class ITagGattManager {
         } catch (Exception ignored) {}
     }
 
-    private void acquireWakeLock() {
+    private void acquireShortWakeLock() {
         try {
             if (wakeLock == null) {
                 PowerManager pm = (PowerManager) appContext.getSystemService(Context.POWER_SERVICE);
                 if (pm != null) {
-                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SafetyLink::ITagBackgroundLock");
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SafetyLink::ITagTriggerLock");
+                    wakeLock.setReferenceCounted(false);
                 }
             }
-            if (wakeLock != null && !wakeLock.isHeld()) {
-                wakeLock.acquire(10 * 60 * 1000L);
+            if (wakeLock != null) {
+                wakeLock.acquire(SHORT_WAKELOCK_MS);
             }
         } catch (Exception e) {
             Log.w(TAG, "WakeLock acquire note: " + e.getMessage());
@@ -561,7 +639,7 @@ public final class ITagGattManager {
 
     private void releaseWakeLock() {
         try {
-            if (wakeLock != null && wakeLock.isHeld() && connectedGatts.isEmpty()) {
+            if (wakeLock != null && wakeLock.isHeld()) {
                 wakeLock.release();
             }
         } catch (Exception ignored) {}

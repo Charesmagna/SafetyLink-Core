@@ -86,6 +86,7 @@ public class ITagPlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        stopScanInternal();
         ITagGattManager.getInstance(getContext()).setEventListener(null);
         super.handleOnDestroy();
     }
@@ -240,7 +241,7 @@ public class ITagPlugin extends Plugin {
         try {
             isScanning = true;
             ScanSettings settings = new ScanSettings.Builder()
-                    .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                    .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
                     .build();
 
             boolean locationServicesEnabled = true;
@@ -273,7 +274,7 @@ public class ITagPlugin extends Plugin {
                 return;
             }
 
-            handler.postDelayed(this::stopScanInternal, 15000);
+            handler.postDelayed(this::stopScanInternal, 12000);
             call.resolve();
         } catch (Exception e) {
             isScanning = false;

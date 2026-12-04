@@ -386,36 +386,64 @@ export const ForcedCountdownOverlay: React.FC = () => {
           </div>
         </div>
 
-        {/* Bottom GPS Telemetry + Immediate Preset Escalation */}
-        <div className="w-full max-w-md space-y-2 z-10 shrink-0">
-          <div className="flex flex-wrap items-center justify-center gap-1.5">
-            {(
-              currentUser?.customPresets || [
-                { id: 'preset-hijack', name: 'Hijack / Car', route: 'Default Routing' },
-                { id: 'preset-security', name: 'Control Room', route: 'Control Room' },
-                { id: 'preset-medical', name: 'Medical', route: 'Medical Dispatch' },
-              ]
-            ).slice(0, 3).map((preset: any) => (
-              <button
-                key={preset.id}
-                type="button"
-                onClick={() => {
-                  useAppStore.setState({ panicCountdown: null });
-                  useAppStore
-                    .getState()
-                    .addAuditLog('DISPATCH', 'SEVERE', 'Preset Triggered: ' + preset.name, `Immediate route to ${preset.route} initiated.`);
-                  useAppStore.getState().triggerPanic(`${preset.name}: Emergency routing to ${preset.route}`, true);
-                }}
-                className="min-h-[36px] px-3 py-1.5 bg-red-950/60 hover:bg-red-900/70 border border-red-500/35 rounded-xl text-[10px] font-mono font-bold text-red-200 transition-colors cursor-pointer"
-              >
-                Send Now: {preset.name}
-              </button>
-            ))}
+        {/* Bottom Direct Preset Escalation Routes + GPS Telemetry */}
+        <div className="w-full max-w-md space-y-2.5 z-10 shrink-0 pt-1">
+          <div className="space-y-1.5">
+            <span className="text-[9px] font-mono font-bold text-slate-400 uppercase tracking-widest block text-center">
+              Direct Preset Escalation Routes
+            </span>
+            <div className="grid grid-cols-1 gap-1.5 text-left max-h-[168px] overflow-y-auto pr-1">
+              {(
+                currentUser?.customPresets && currentUser.customPresets.length > 0
+                  ? currentUser.customPresets
+                  : [
+                      { id: 'preset-hijack', name: 'Car Accident / Hijacked', icon: '🚗', route: 'Default Routing' },
+                      { id: 'preset-clockin', name: 'Clock-in Time Check-In', icon: '⏱️', route: 'Supervisor' },
+                      { id: 'preset-security', name: 'Security / Command Room Link', icon: '🏢', route: 'Control Room' },
+                      { id: 'preset-medical', name: 'Medical / Trauma Emergency', icon: '🩺', route: 'Medical Dispatch' },
+                      { id: 'preset-suspicious', name: 'Suspicious Patrol Escort', icon: '🐕', route: 'Community Watch' },
+                    ]
+              ).map((preset: any) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  id={preset.id}
+                  onClick={() => {
+                    useAppStore.setState({ panicCountdown: null });
+                    useAppStore
+                      .getState()
+                      .addAuditLog(
+                        'DISPATCH',
+                        'SEVERE',
+                        'Preset Triggered: ' + preset.name,
+                        `Immediate route to ${preset.route} initiated.`
+                      );
+                    useAppStore
+                      .getState()
+                      .triggerPanic(`${preset.name}: Emergency routing to ${preset.route}`, true);
+                  }}
+                  className="min-h-[44px] px-3 py-2 bg-slate-900/85 hover:bg-slate-800 border border-slate-800 hover:border-red-500/40 rounded-xl flex items-center justify-between gap-3 text-left transition-all group cursor-pointer"
+                >
+                  <div className="space-y-0.5 min-w-0 flex-1">
+                    <div className="text-[11px] font-bold text-slate-200 font-mono group-hover:text-white transition-colors truncate">
+                      {preset.icon ? `${preset.icon} ` : ''}
+                      {preset.name}
+                    </div>
+                    <div className="text-[9px] font-mono text-slate-400 truncate">
+                      Route: {preset.route}
+                    </div>
+                  </div>
+                  <span className="text-[9px] font-mono font-bold uppercase text-red-400 shrink-0">
+                    Send Now
+                  </span>
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="p-2.5 bg-slate-900/85 border border-slate-800 rounded-xl flex items-center justify-between gap-2 text-left">
             <div className="flex items-center gap-2 min-w-0">
-              <ShieldAlert className="w-4 h-4 text-amber-500 animate-pulse shrink-0" />
+              <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0" />
               <span className="text-[11px] font-bold text-slate-300 font-mono truncate">
                 {userLocation ? `${userLocation.lat.toFixed(5)}, ${userLocation.lng.toFixed(5)}` : 'Acquiring GPS lock...'}
               </span>
