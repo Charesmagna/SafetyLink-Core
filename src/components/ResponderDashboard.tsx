@@ -1,5 +1,7 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { APIProvider, Map as GoogleMap, AdvancedMarker, useMap } from '@vis.gl/react-google-maps';
+import { MapContainer, TileLayer, CircleMarker, Popup } from 'react-leaflet';
+import 'leaflet/dist/leaflet.css';
 import { useAppStore } from '../utils/store';
 import { SceneErrorBoundary } from './three/SceneErrorBoundary';
 
@@ -51,7 +53,14 @@ export const ResponderDashboard: React.FC = () => {
   const focusLoc = (selectedUser as any)?.lastLocation || mapCenter;
   const focusLat = typeof focusLoc?.lat === 'number' && focusLoc.lat !== 0 ? focusLoc.lat : mapCenter.lat;
   const focusLng = typeof focusLoc?.lng === 'number' && focusLoc.lng !== 0 ? focusLoc.lng : mapCenter.lng;
-  const GMAPS_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '';
+  const GMAPS_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+  const [googleMapsBlocked, setGoogleMapsBlocked] = useState<boolean>(!GMAPS_KEY);
+
+  useEffect(() => {
+    const onQuotaOrAuthFailure = () => setGoogleMapsBlocked(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaOrAuthFailure);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaOrAuthFailure);
+  }, []);
 
   return (
     <div className="flex flex-col h-full bg-slate-950 text-white overflow-hidden">
@@ -141,13 +150,13 @@ export const ResponderDashboard: React.FC = () => {
               <TacticalCampus3DScene heightClass="h-full" />
             </Suspense>
           </SceneErrorBoundary>
-        ) : (
+        ) : GMAPS_KEY && !googleMapsBlocked ? (
           <APIProvider apiKey={GMAPS_KEY} language="en" region="ZA">
             <GoogleMap
               defaultCenter={{ lat: focusLat, lng: focusLng }}
               defaultZoom={14}
               mapId="DEMO_MAP_ID"
-              internalUsageAttributionIds={["gmp_mcp_codeassist_v1_aistudio", "gmp_git_agentskills_v1"]}
+              internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
               mapTypeId={mapTypeId}
               style={{ width: '100%', height: '100%' }}
               gestureHandling="greedy"
@@ -184,6 +193,40 @@ export const ResponderDashboard: React.FC = () => {
               })}
             </GoogleMap>
           </APIProvider>
+        ) : (
+          <MapContainer
+            center={[focusLat, focusLng]}
+            zoom={14}
+            style={{ width: '100%', height: '100%' }}
+            className="z-0"
+          >
+            <TileLayer
+              attribution="&copy; OpenStreetMap contributors"
+              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+            />
+            {guardedUsers.map(u => {
+              const loc = (u as any).lastLocation as any;
+              if (!loc?.lat || !loc?.lng) return null;
+              const status = getUserStatus(u);
+              const color = STATUS_COLORS[status];
+              return (
+                <CircleMarker
+                  key={u.id}
+                  center={[loc.lat, loc.lng]}
+                  radius={selectedUserId === u.id ? 10 : 7}
+                  pathOptions={{ color: '#ffffff', weight: 2, fillColor: color, fillOpacity: 0.95 }}
+                  eventHandlers={{ click: () => setSelectedUserId(u.id) }}
+                >
+                  <Popup>
+                    <div className="text-xs font-sans">
+                      <strong>{u.fullName}</strong>
+                      <div>Status: {status}</div>
+                    </div>
+                  </Popup>
+                </CircleMarker>
+              );
+            })}
+          </MapContainer>
         )}
       </div>
 

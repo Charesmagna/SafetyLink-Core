@@ -1,10 +1,14 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { APIProvider, Map as GoogleMap, AdvancedMarker, Pin } from '@vis.gl/react-google-maps';
+import { MapContainer, TileLayer, CircleMarker, Popup } from 'react-leaflet';
+import 'leaflet/dist/leaflet.css';
 import { useAppStore } from '../utils/store';
 import { useEditorialStore } from '../utils/editorialStore';
 import { SceneErrorBoundary } from './three/SceneErrorBoundary';
 
 const TacticalCampus3DScene = lazy(() => import('./three/TacticalCampus3DScene'));
+
+const GMAPS_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
 
 export const OrgWarRoom: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const { meshNodes, panicEvents, currentOrg } = useAppStore();
@@ -14,22 +18,36 @@ export const OrgWarRoom: React.FC<{ embedded?: boolean }> = ({ embedded = false 
     lat: p.lat,
     lng: p.lng,
     status: p.status,
+    description: p.description,
   }));
   const [messages, setMessages] = useState<string[]>([]);
   const [mapTypeId, setMapTypeId] = useState<'roadmap' | 'satellite' | 'hybrid'>('hybrid');
   const [viewMode, setViewMode] = useState<'2d' | '3d'>('2d');
+  const [googleMapsBlocked, setGoogleMapsBlocked] = useState<boolean>(!GMAPS_KEY);
+  const [mapProviderMode, setMapProviderMode] = useState<'google' | 'osm'>(GMAPS_KEY ? 'google' : 'osm');
 
   const activeIncident = liveSOSStream.find((s: any) => s.lat && s.lng && s.status !== 'RESOLVED') || liveSOSStream[0];
   const targetLat = activeIncident?.lat || -26.3085;
   const targetLng = activeIncident?.lng || 27.8344;
 
   useEffect(() => {
+    const onQuotaOrAuthFailure = () => {
+      setGoogleMapsBlocked(true);
+      setMapProviderMode('osm');
+    };
+    window.addEventListener('gmp-quota-exceeded', onQuotaOrAuthFailure);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaOrAuthFailure);
+  }, []);
+
+  useEffect(() => {
     const eventSource = new EventSource('https://ntfy.sh/safetylink_warroom/sse');
     eventSource.onmessage = (e) => {
-      setMessages(prev => [...prev, e.data]);
+      setMessages((prev) => [...prev, e.data]);
     };
     return () => eventSource.close();
   }, []);
+
+  const useGoogleMap = Boolean(GMAPS_KEY) && !googleMapsBlocked && mapProviderMode === 'google';
 
   return (
     <div className={`bg-[#020617] ${embedded ? 'h-full min-h-[580px]' : 'h-screen'} text-slate-200 flex flex-col font-sans`}>
@@ -77,10 +95,23 @@ export const OrgWarRoom: React.FC<{ embedded?: boolean }> = ({ embedded = false 
               3D Tactical Twin
             </button>
           </div>
-          {viewMode === '2d' && (
+          {viewMode === '2d' && GMAPS_KEY && !googleMapsBlocked && (
             <button
               type="button"
-              onClick={() => setMapTypeId(prev => prev === 'hybrid' ? 'roadmap' : prev === 'roadmap' ? 'satellite' : 'hybrid')}
+              onClick={() => setMapProviderMode((prev) => (prev === 'google' ? 'osm' : 'google'))}
+              className="text-[10px] px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-md hover:bg-slate-700 font-bold uppercase tracking-wider"
+            >
+              {useGoogleMap ? 'Google Maps' : 'Open Map'}
+            </button>
+          )}
+          {viewMode === '2d' && useGoogleMap && (
+            <button
+              type="button"
+              onClick={() =>
+                setMapTypeId((prev) =>
+                  prev === 'hybrid' ? 'roadmap' : prev === 'roadmap' ? 'satellite' : 'hybrid'
+                )
+              }
               className="text-[10px] px-3 py-1.5 bg-slate-800 border border-slate-700 rounded-md hover:bg-slate-700 font-bold uppercase tracking-wider"
             >
               View: {mapTypeId}
@@ -119,20 +150,25 @@ export const OrgWarRoom: React.FC<{ embedded?: boolean }> = ({ embedded = false 
                 <TacticalCampus3DScene heightClass="h-full" orgName={currentOrg?.name} />
               </Suspense>
             </SceneErrorBoundary>
-          ) : (
-            <APIProvider apiKey={import.meta.env.VITE_GOOGLE_MAPS_API_KEY || ''} language="en" region="ZA">
+          ) : useGoogleMap ? (
+            <APIProvider apiKey={GMAPS_KEY} language="en" region="ZA">
               <GoogleMap
                 mapId="DEMO_MAP_ID"
-                internalUsageAttributionIds={["gmp_mcp_codeassist_v1_aistudio", "gmp_git_agentskills_v1"]}
+                internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
                 mapTypeId={mapTypeId}
                 defaultZoom={12}
                 defaultCenter={{ lat: targetLat, lng: targetLng }}
+                style={{ width: '100%', height: '100%' }}
                 disableDefaultUI={false}
                 gestureHandling="greedy"
               >
-                {meshNodes.map(node => (
+                {meshNodes.map((node) => (
                   <AdvancedMarker key={node.id} position={{ lat: node.lat, lng: node.lng }}>
-                    <Pin background={node.status === 'ACTIVE' ? '#ef4444' : '#3b82f6'} borderColor="#fff" glyphColor="#fff" />
+                    <Pin
+                      background={node.status === 'ACTIVE' ? '#ef4444' : '#3b82f6'}
+                      borderColor="#fff"
+                      glyphColor="#fff"
+                    />
                   </AdvancedMarker>
                 ))}
                 {liveSOSStream.map((sos: any) =>
@@ -144,6 +180,61 @@ export const OrgWarRoom: React.FC<{ embedded?: boolean }> = ({ embedded = false 
                 )}
               </GoogleMap>
             </APIProvider>
+          ) : (
+            <MapContainer
+              center={[targetLat, targetLng]}
+              zoom={13}
+              style={{ width: '100%', height: '100%' }}
+              className="z-0"
+            >
+              <TileLayer
+                attribution="&copy; OpenStreetMap contributors"
+                url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+              />
+              {meshNodes.map((node) => (
+                <CircleMarker
+                  key={node.id}
+                  center={[node.lat, node.lng]}
+                  radius={8}
+                  pathOptions={{
+                    color: '#ffffff',
+                    weight: 2,
+                    fillColor: node.status === 'ACTIVE' ? '#ef4444' : '#3b82f6',
+                    fillOpacity: 0.9,
+                  }}
+                >
+                  <Popup>
+                    <div className="text-xs font-sans">
+                      <strong>{node.name || node.id}</strong>
+                      <div>Status: {node.status}</div>
+                    </div>
+                  </Popup>
+                </CircleMarker>
+              ))}
+              {liveSOSStream.map((sos: any) =>
+                sos.lat && sos.lng ? (
+                  <CircleMarker
+                    key={sos.id}
+                    center={[sos.lat, sos.lng]}
+                    radius={10}
+                    pathOptions={{
+                      color: '#ffffff',
+                      weight: 2,
+                      fillColor: '#ef4444',
+                      fillOpacity: 0.95,
+                    }}
+                  >
+                    <Popup>
+                      <div className="text-xs font-sans">
+                        <strong>Active SOS: {sos.id}</strong>
+                        <div>Status: {sos.status}</div>
+                        {sos.description && <div>{sos.description}</div>}
+                      </div>
+                    </Popup>
+                  </CircleMarker>
+                ) : null
+              )}
+            </MapContainer>
           )}
         </div>
 

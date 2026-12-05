@@ -727,7 +727,7 @@ export const OfflineMap: React.FC = () => {
         ) : GMAPS_KEY ? (
           <APIProvider apiKey={GMAPS_KEY} language="en" region="ZA">
             <GoogleMap
-              internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio', 'gmp_git_agentskills_v1']}
+              internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
               mapId="DEMO_MAP_ID"
               defaultZoom={14}
               defaultCenter={{ lat: userLat, lng: userLng }}

@@ -2031,19 +2031,19 @@ const App: React.FC = () => {
       {mapsQuotaError && (
         <div
           role="alert"
-          className="sticky top-0 z-[99998] flex items-center justify-between gap-4 bg-amber-50 border-b border-amber-200 px-4 py-3 text-sm text-amber-900"
+          className="sticky top-0 z-[99998] flex items-center justify-between gap-4 bg-amber-50 border-b border-amber-200 px-4 py-2.5 text-xs md:text-sm text-amber-900 shadow-sm"
         >
           <span>
-            <strong>Google Maps daily quota reached.</strong>{' '}
-            The map cannot load right now — you can switch to Open Live Map or 3D Map, or continue with your own Google Cloud API key. (Emergency dispatch remains unaffected.){' '}
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
             <a
               href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
               target="_blank"
               rel="noopener noreferrer"
-              className="underline font-medium hover:text-amber-950"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
             >
-              Learn how to fix this
-            </a>
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
           </span>
           <button
             type="button"
