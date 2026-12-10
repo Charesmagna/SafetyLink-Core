@@ -103,8 +103,18 @@ export function Header({ onLogin, onRegisterOrg, onNavigate, activePage = 'home'
             })}
           </nav>
 
-          {/* Right: Theme Toggle, Download Menu, Log In & Primary CTA */}
+          {/* Right: Lite Switcher, Theme Toggle, Download Menu, Log In & Primary CTA */}
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('sl-toggle-lite-mode', { detail: true }))}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold border border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 transition-colors cursor-pointer"
+              title="Open SafetyLink Lite"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+              <span>Lite</span>
+            </button>
+
             {/* Download Quick Dropdown (Official Version 1 APK + Windows EXE) */}
             <div className="relative hidden sm:block">
               <button

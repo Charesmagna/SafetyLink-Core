@@ -54,6 +54,9 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [loginError, setLoginError] = useState('');
+  const [showAdminBootstrap, setShowAdminBootstrap] = useState(false);
+  const [bootstrapPassword, setBootstrapPassword] = useState('');
+  const [bootstrapBusy, setBootstrapBusy] = useState(false);
   const [isSubmittingAuth, setIsSubmittingAuth] = useState(false);
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
   const [showPopia, setShowPopia] = useState(false);
@@ -141,9 +144,11 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
     if (e?.preventDefault) e.preventDefault();
     if (isSubmittingAuth) return;
     setLoginError('');
+    setShowAdminBootstrap(false);
 
     const cleanUsername = loginUsername.trim();
-    const cleanPassword = loginPassword.trim();
+    // Preserve saved/long password characters verbatim without trimming
+    const rawPassword = loginPassword;
     const cleanOrg = loginOrgCode.trim();
 
     if (!cleanUsername && !cleanOrg) {
@@ -153,9 +158,13 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
 
     setIsSubmittingAuth(true);
     try {
-      const res = await login(cleanUsername || cleanOrg, skipPasswordCheck ? '' : cleanPassword, cleanOrg, skipPasswordCheck);
+      const res = await login(cleanUsername || cleanOrg, skipPasswordCheck ? '' : rawPassword, cleanOrg, skipPasswordCheck);
       if (!res.success) {
         setLoginError(res.error || 'Invalid credentials or code combination.');
+        if (res.role === 'ADMIN' && res.needsBootstrap) {
+          setShowAdminBootstrap(true);
+          setBootstrapPassword(rawPassword);
+        }
       } else if (loginReferralCode.trim() && !referralApplied) {
         const { users } = useAppStore.getState();
         const user = users.find(u => u.username.toLowerCase() === cleanUsername.toLowerCase());
@@ -167,6 +176,41 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
       }
     } finally {
       setIsSubmittingAuth(false);
+    }
+  };
+
+  const handleClaimPreviewAdmin = async () => {
+    if (bootstrapBusy) return;
+    if (bootstrapPassword.length < 8) {
+      setLoginError('Choose an administrator password with at least 8 characters.');
+      return;
+    }
+    setBootstrapBusy(true);
+    setLoginError('');
+    try {
+      const resp = await fetch('/api/admin/bootstrap', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: bootstrapPassword }),
+      });
+      const data = await resp.json().catch(() => ({} as any));
+      if (!resp.ok || !data?.token) {
+        setLoginError(data?.error || 'Could not claim preview Super Admin passcode.');
+        return;
+      }
+      useAppStore.setState({
+        currentUser: null,
+        currentOrg: null,
+        superAdminActive: true,
+        token: data.token,
+        localAdminToken: data.localToken || data.token,
+      });
+      setShowAdminBootstrap(false);
+      setTimeout(() => useAppStore.getState().fetchSuperAdminData(), 50);
+    } catch {
+      setLoginError('Unable to reach preview server to claim Super Admin access.');
+    } finally {
+      setBootstrapBusy(false);
     }
   };
 
@@ -310,6 +354,21 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
           ← Back to Website
         </button>
       )}
+
+      {/* Switch to SafetyLink Lite */}
+      <button
+        type="button"
+        onClick={() => window.dispatchEvent(new CustomEvent('sl-toggle-lite-mode', { detail: true }))}
+        className={`absolute top-4 right-16 z-50 px-3.5 py-2 rounded-full border text-xs font-semibold tracking-wide transition-all shadow-lg cursor-pointer flex items-center gap-1.5 ${
+          globalTheme === 'dark'
+            ? 'bg-slate-900/90 border-emerald-500/30 text-emerald-300 hover:border-emerald-400/60 hover:bg-slate-800'
+            : 'bg-white/95 border-emerald-500/40 text-emerald-700 hover:bg-emerald-50'
+        }`}
+        title="Open SafetyLink Lite"
+      >
+        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+        <span>SafetyLink Lite</span>
+      </button>
 
       {/* Top Right Theme Toggle */}
       <button
@@ -457,8 +516,23 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
               </div>
 
               {loginError && (
-                <div className="p-3.5 bg-red-950/20 border border-red-500/20 rounded-2xl text-red-400 text-xs font-mono leading-relaxed">
-                  ⚠️ {loginError}
+                <div className="p-3.5 bg-red-950/20 border border-red-500/20 rounded-2xl text-red-400 text-xs font-mono leading-relaxed space-y-2.5">
+                  <div>⚠️ {loginError}</div>
+                  {showAdminBootstrap && (
+                    <div className="pt-2.5 border-t border-red-500/20 space-y-2 text-slate-300 font-sans">
+                      <p className="text-[11px] leading-relaxed text-amber-200">
+                        Preview server Super Admin password is not set yet. You can claim your password once for this preview instance (hashed securely on the server, overridden if <code className="font-mono text-amber-300">ADMIN_PASSWORD</code> is set in Secrets).
+                      </p>
+                      <button
+                        type="button"
+                        disabled={bootstrapBusy || bootstrapPassword.length < 8}
+                        onClick={handleClaimPreviewAdmin}
+                        className="w-full py-2.5 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-semibold text-xs transition-colors cursor-pointer"
+                      >
+                        {bootstrapBusy ? 'Claiming Super Admin...' : 'Claim Entered Password for Preview Super Admin'}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -466,6 +540,8 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
                 <label className="text-[9px] font-bold text-slate-400 mb-1.5 uppercase tracking-wider">Email / Username</label>
                 <input
                   type="text"
+                  name="username"
+                  autoComplete="username"
                   value={loginUsername}
                   onChange={e => setLoginUsername(e.target.value)}
                   placeholder="e.g. thabo_m or user@gmail.com (optional if Org Code filled)"
@@ -480,6 +556,8 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
                 </div>
                 <input
                   type="text"
+                  name="orgCode"
+                  autoComplete="off"
                   value={loginOrgCode}
                   onChange={e => setLoginOrgCode(e.target.value.toUpperCase())}
                   placeholder="e.g. SL-ORG-001 or SL-DEEPSOUTH-002"
@@ -513,6 +591,8 @@ export const AuthScreen: React.FC<{ onBackToSite?: () => void; initialView?: 'LO
                 <div className="relative">
                   <input
                     type={showLoginPassword ? 'text' : 'password'}
+                    name="password"
+                    autoComplete="current-password"
                     value={loginPassword}
                     onChange={e => setLoginPassword(e.target.value)}
                     placeholder="••••••••"

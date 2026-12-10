@@ -1178,6 +1178,21 @@ const App: React.FC = () => {
             </a>
           )}
 
+          {/* Switch to SafetyLink Lite */}
+          <button
+            type="button"
+            onClick={() => window.dispatchEvent(new CustomEvent('sl-toggle-lite-mode', { detail: true }))}
+            className={`px-2.5 py-1.5 rounded-xl border text-[9.5px] font-semibold tracking-wide transition-all cursor-pointer flex items-center gap-1.5 shrink-0 ${
+              globalTheme === 'light'
+                ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-800'
+                : 'bg-slate-950/75 hover:bg-slate-900 border-emerald-500/25 text-emerald-300 hover:border-emerald-400/45'
+            }`}
+            title="Switch to SafetyLink Lite minimal experience"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+            <span>Lite</span>
+          </button>
+
           {/* Theme Toggle (Sun / Moon) */}
           <button
             id="app-theme-toggle-btn"

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "tsx server.ts",
     "build": "vite build",
+    "build:lite": "VITE_APP_FLAVOR=lite vite build",
     "start": "tsx server.ts",
     "lint": "tsc --noEmit"
   },

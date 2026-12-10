@@ -170,7 +170,7 @@ interface AppState {
   // Actions
   registerUser: (user: Omit<UserProfile, 'id' | 'createdAt'> & { password?: string; autoLogin?: boolean; pinCode?: string; duressPin?: string }) => Promise<{ success: boolean; error?: string; provisionalOffline?: boolean }>;
   registerOrganization: (org: Omit<Organization, 'id' | 'createdAt'> & { id?: string; password?: string }) => Promise<(Organization & { error?: string }) | null>;
-  login: (username: string, password?: string, orgCode?: string, skipPasswordCheck?: boolean) => Promise<{ success: boolean; error?: string; role: 'USER' | 'ORG' | 'ADMIN' }>;
+  login: (username: string, password?: string, orgCode?: string, skipPasswordCheck?: boolean) => Promise<{ success: boolean; error?: string; role: 'USER' | 'ORG' | 'ADMIN'; needsBootstrap?: boolean }>;
   signInWithGoogle: () => Promise<{ success: boolean; error?: string; role?: string }>;
   fetchSuperAdminData: () => Promise<void>;
   unlockOrganizationTrial: (id: string) => Promise<void>;
@@ -2028,18 +2028,23 @@ export const useAppStore = create<AppState>((set, get) => ({
   login: async (username, password, orgCode = '', skipPasswordCheck = false) => {
     const rawUsername = (username || '').trim();
     const rawOrgCode = (orgCode || '').trim();
-    const rawPassword = (password || '').trim();
+    // Never trim passwords — preserve every character of long or saved passwords verbatim
+    const rawPassword = String(password || '');
 
-    const compactAdminUser = rawUsername.toLowerCase().replace(/\s+/g, '');
+    const compactAdminUser = rawUsername.toLowerCase().replace(/[\s_-]+/g, '');
     const compactAdminOrg = rawOrgCode.toLowerCase().replace(/\s+/g, '');
     const isSuperAdminAttempt =
       compactAdminUser === 'safetylink' ||
-      compactAdminUser === 'sl-admin-0000' ||
-      (!compactAdminUser && compactAdminOrg === 'sl-admin-0000');
+      compactAdminUser === 'sladmin0000' ||
+      compactAdminOrg === 'sl-admin-0000';
 
     // Superadmin: always verified against the server when logging in as "safetylink", "safety link", or "SL-admin-0000".
     if (isSuperAdminAttempt) {
-      const payload = JSON.stringify({ email: 'safetylink', password: rawPassword });
+      const workerIdentifier =
+        compactAdminUser === 'safetylink' || compactAdminUser === 'sladmin0000' || !rawUsername
+          ? 'safetylink'
+          : rawUsername;
+      const payload = JSON.stringify({ email: workerIdentifier, password: rawPassword });
       const isPreviewServerHost =
         !Capacitor.isNativePlatform() &&
         typeof window !== 'undefined' &&
@@ -2047,6 +2052,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       let lastErrMsg = '';
       let reachedAnyServer = false;
+      let needsBootstrap = false;
 
       // 1. On local / AI Studio preview server, try same-origin Express first.
       // It verifies against both local config AND live production api.safetylink.online,
@@ -2077,9 +2083,21 @@ export const useAppStore = create<AppState>((set, get) => ({
             if (localData?.error) {
               lastErrMsg = String(localData.error);
             }
-            if (localRes.status === 429) {
-              return { success: false, error: lastErrMsg || 'Too many login attempts. Please wait 15 minutes and try again.', role: 'ADMIN' };
+            if (localData?.needsBootstrap) {
+              needsBootstrap = true;
             }
+            // If Express already received an authoritative 401 from production Worker, do NOT
+            // immediately re-post the same credentials from the browser (which doubles rate-limit strikes).
+            if (localRes.status === 401 && localData?.checkedProduction) {
+              return {
+                success: false,
+                error: lastErrMsg || 'Email or password is incorrect.',
+                role: 'ADMIN',
+                needsBootstrap,
+              };
+            }
+            // Note: if localRes.status === 429 (shared preview egress IP rate-limited on Worker),
+            // intentionally fall through to step 2 so the user's own browser IP can authenticate directly.
           }
         } catch {
           // Fall through to live Cloudflare Worker endpoints
@@ -2109,7 +2127,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           return { success: true, role: 'ADMIN' };
         }
         const exactError = adminData?.error || lastErrMsg || 'Invalid credentials. Please verify username and password.';
-        return { success: false, error: exactError, role: 'ADMIN' };
+        return { success: false, error: exactError, role: 'ADMIN', needsBootstrap };
       } catch {
         return {
           success: false,
@@ -2117,6 +2135,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             ? lastErrMsg
             : 'No connection to the SafetyLink server. Try again when you are online.',
           role: 'ADMIN',
+          needsBootstrap,
         };
       }
     }

@@ -3834,7 +3834,7 @@ Rules:
         args: [hashed, Date.now()],
       });
       const token = signSessionToken({ superAdmin: true, orgId: 0, orgCode: 'SL-ADMIN-0000' }, 8 * 3600_000);
-      return res.status(201).json({ token, org_name: 'SafetyLink Super Admin', org_code: 'SL-ADMIN-0000', superAdmin: true });
+      return res.status(201).json({ token, localToken: token, org_name: 'SafetyLink Super Admin', org_code: 'SL-ADMIN-0000', superAdmin: true });
     } catch (e: any) {
       return res.status(500).json({ error: e?.message || 'Bootstrap failed' });
     }
@@ -3884,8 +3884,8 @@ Rules:
     try {
       const { email, password } = req.body || {};
       const rawEmail = String(email || 'safetylink').trim();
-      const compactWho = rawEmail.toLowerCase().replace(/\s+/g, '');
-      const allowedEmail = String(process.env.ADMIN_EMAIL || 'safetylink').trim().toLowerCase();
+      const compactWho = rawEmail.toLowerCase().replace(/[\s_-]+/g, '');
+      const allowedEmail = String(process.env.ADMIN_EMAIL || 'safetylink').trim().toLowerCase().replace(/[\s_-]+/g, '');
       const pass = String(password || '');
       if (!pass) {
         return res.status(400).json({ error: "Password is required." });
@@ -3893,7 +3893,7 @@ Rules:
 
       const emailLooksSuperAdmin =
         compactWho === 'safetylink' ||
-        compactWho === 'sl-admin-0000' ||
+        compactWho === 'sladmin0000' ||
         compactWho === allowedEmail ||
         rawEmail.includes('@');
 
@@ -3926,7 +3926,7 @@ Rules:
       }
 
       // Server-side verification against live production SafetyLink Worker (PBKDF2-SHA256)
-      const workerEmail = compactWho === 'sl-admin-0000' || compactWho === 'safetylink' ? 'safetylink' : rawEmail.toLowerCase();
+      const workerEmail = compactWho === 'sladmin0000' || compactWho === 'safetylink' ? 'safetylink' : rawEmail.toLowerCase();
       const prodCheck = await verifyAgainstProductionWorker(workerEmail, pass);
       if (prodCheck.ok && prodCheck.token) {
         const localToken = signSessionToken({ superAdmin: true, orgId: 0, orgCode: 'SL-ADMIN-0000' }, 8 * 3600_000);
@@ -3941,11 +3941,15 @@ Rules:
       }
 
       if (prodCheck.status === 429) {
-        return res.status(429).json({ error: prodCheck.error || "Too many attempts. Try again in 15 minutes." });
+        return res.status(429).json({
+          error: prodCheck.error || "Too many attempts. Try again in 15 minutes.",
+          needsBootstrap: !configuredPass && !storedHash,
+        });
       }
 
-      return res.status(prodCheck.status === 401 ? 401 : 401).json({
+      return res.status(401).json({
         error: prodCheck.error || "Invalid administrator credentials.",
+        checkedProduction: prodCheck.status === 401,
         needsBootstrap: !configuredPass && !storedHash,
       });
     } catch (e: any) {

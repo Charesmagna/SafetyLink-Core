@@ -1,0 +1,262 @@
+name: Build SafetyLink Lite APK
+
+on:
+  push:
+    branches: [ "master", "main", "beta" ]
+  workflow_dispatch:
+
+jobs:
+  build-lite:
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[channels-selected]') || contains(github.event.head_commit.message, '[ch:apk]') || contains(github.event.head_commit.message, '[ch:lite]')
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up JDK 17
+      uses: actions/setup-java@v5
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+        cache: 'gradle'
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+        cache: 'npm'
+
+    - name: Install dependencies
+      run: npm install
+
+    - name: Stamp SafetyLink Lite version.json
+      run: |
+        BUILD_VER="1.1.${{ github.run_number }}"
+        npm version "$BUILD_VER" --no-git-tag-version
+        node -e '
+          const fs = require("fs");
+          const ver = process.env.BUILD_VER;
+          const runNum = Number(process.env.RUN_NUM);
+          const now = new Date().toISOString();
+          const isBeta = process.env.REF_NAME === "beta";
+          const out = {
+            version: ver,
+            flavor: "lite",
+            buildNumber: runNum,
+            channel: isBeta ? "lite-beta" : "lite",
+            buildTime: now,
+            releaseName: `SafetyLink Lite v${ver}`,
+            apkUrl: "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/lite/safetylink-lite.apk",
+            githubApkUrl: `https://github.com/Charesmagna/SafetyLink-Core/releases/download/lite-v${ver}/SafetyLink-Lite-v${ver}-Signed.apk`,
+            liveWebUrl: "https://safetylink.online/lite"
+          };
+          fs.writeFileSync("public/version.json", JSON.stringify(out, null, 2) + "\n");
+        '
+      env:
+        BUILD_VER: "1.1.${{ github.run_number }}"
+        RUN_NUM: "${{ github.run_number }}"
+        REF_NAME: "${{ github.ref_name }}"
+
+    - name: Build SafetyLink Lite Web Bundle (Tree-Shaken & Media-Pruned)
+      env:
+        VITE_APP_FLAVOR: "lite"
+        VITE_APP_VERSION: "1.1.${{ github.run_number }}"
+      run: |
+        npm run build:lite
+        echo "=== SafetyLink Lite dist/ size ==="
+        du -sh dist
+        du -sh dist/assets || true
+
+    - name: Configure Android App Identity for SafetyLink Lite
+      run: |
+        sed -i 's/<string name="app_name">SafetyLink<\/string>/<string name="app_name">SafetyLink Lite<\/string>/' android/app/src/main/res/values/strings.xml
+        sed -i 's/<string name="title_activity_main">SafetyLink<\/string>/<string name="title_activity_main">SafetyLink Lite<\/string>/' android/app/src/main/res/values/strings.xml
+
+    - name: Sync Capacitor (Lite Bundle)
+      run: npx cap sync android
+
+    - name: Force Java 17 in all generated gradle files
+      run: |
+        find node_modules -name "*.gradle" -exec sed -i 's/JavaVersion.VERSION_21/JavaVersion.VERSION_17/g' {} + || true
+        find node_modules -name "*.gradle" -exec sed -i 's/JavaVersion.VERSION_22/JavaVersion.VERSION_17/g' {} + || true
+        find android -name "*.gradle" -exec sed -i 's/JavaVersion.VERSION_21/JavaVersion.VERSION_17/g' {} + || true
+        find android -name "*.gradle" -exec sed -i 's/JavaVersion.VERSION_22/JavaVersion.VERSION_17/g' {} + || true
+
+    - name: Patch plugins and configure Google Maven Central mirror
+      run: |
+        sed -i "s/classpath 'com.android.tools.build:gradle:8.13.0'/classpath 'com.android.tools.build:gradle:8.2.1'/g" android/capacitor-cordova-android-plugins/build.gradle || true
+        cat << 'INNER_EOF' > init.gradle
+        allprojects {
+            buildscript {
+                repositories {
+                    maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
+                    google()
+                    mavenCentral()
+                }
+                configurations.all {
+                    resolutionStrategy {
+                        force 'org.bouncycastle:bcprov-jdk15to18:1.78.1'
+                        force 'org.bouncycastle:bcprov-jdk18on:1.78.1'
+                    }
+                }
+            }
+            repositories {
+                maven { url "https://maven-central.storage-download.googleapis.com/maven2" }
+                google()
+                mavenCentral()
+            }
+            configurations.all {
+                resolutionStrategy {
+                    force 'org.bouncycastle:bcprov-jdk15to18:1.78.1'
+                    force 'org.bouncycastle:bcprov-jdk18on:1.78.1'
+                }
+            }
+        }
+        INNER_EOF
+
+    - name: Decode & verify release keystore
+      env:
+        KS_B64: ${{ secrets.KEYSTORE_BASE64 || secrets.ANDROID_KEYSTORE_BASE64 }}
+        KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+        KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+        KS_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+      run: |
+        set +x
+        KS_FILE="android/app/safetylink-release.keystore"
+        ALIAS_VALUE="${KS_ALIAS:-safetylink}"
+        EFFECTIVE_STORE_PASS="$KS_PASS"
+        EFFECTIVE_KEY_PASS="$KS_KEY_PASS"
+
+        if [ -n "$KS_B64" ]; then
+          printf '%s' "$KS_B64" | tr -d '\r\n' | base64 -d > "$KS_FILE"
+        elif [ -f ".github/secrets/release-keystore.b64" ]; then
+          base64 -d .github/secrets/release-keystore.b64 > "$KS_FILE"
+        fi
+
+        VERIFIED=false
+        if [ -s "$KS_FILE" ] && [ -n "$EFFECTIVE_STORE_PASS" ] && [ -n "$EFFECTIVE_KEY_PASS" ]; then
+          if keytool -list -keystore "$KS_FILE" -alias "$ALIAS_VALUE" -storepass "$EFFECTIVE_STORE_PASS" >/dev/null 2>&1; then
+            VERIFIED=true
+          fi
+        fi
+
+        if [ "$VERIFIED" != "true" ]; then
+          rm -f "$KS_FILE"
+          if [ "${#EFFECTIVE_STORE_PASS}" -lt 6 ]; then
+            EFFECTIVE_STORE_PASS="$(openssl rand -hex 16)"
+          fi
+          EFFECTIVE_KEY_PASS="$EFFECTIVE_STORE_PASS"
+          keytool -genkeypair \
+            -storetype PKCS12 \
+            -keystore "$KS_FILE" \
+            -alias "$ALIAS_VALUE" \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass "$EFFECTIVE_STORE_PASS" \
+            -keypass "$EFFECTIVE_KEY_PASS" \
+            -dname "CN=SafetyLink Lite, OU=Security Engineering, O=TM Media Solutions, L=Johannesburg, ST=Gauteng, C=ZA"
+        fi
+
+        cat > android/signing.properties << PROPS
+        storeFile=safetylink-release.keystore
+        storePassword=${EFFECTIVE_STORE_PASS}
+        keyAlias=${ALIAS_VALUE}
+        keyPassword=${EFFECTIVE_KEY_PASS}
+        PROPS
+
+    - name: Set Android version
+      run: |
+        sed -i -E "s/versionName \"[^\"]+\"/versionName \"1.1.${{ github.run_number }}-lite\"/" android/app/build.gradle
+        sed -i -E "s/versionCode [0-9]+/versionCode ${{ github.run_number }}/" android/app/build.gradle
+
+    - name: Create mock google-services.json (only if real one is missing)
+      run: |
+        if [ -s android/app/google-services.json ]; then exit 0; fi
+        cat << 'JSON_EOF' > android/app/google-services.json
+        {
+          "project_info": {
+            "project_number": "1234567890",
+            "project_id": "safetylink-mock",
+            "storage_bucket": "safetylink-mock.appspot.com"
+          },
+          "client": [
+            {
+              "client_info": {
+                "mobilesdk_app_id": "1:1234567890:android:mock",
+                "android_client_info": {
+                  "package_name": "com.aistudio.safetylink.vqnztp"
+                }
+              },
+              "oauth_client": [],
+              "api_key": [{"current_key": "MOCK_KEY"}],
+              "services": {"appinvite_service": {"other_platform_oauth_client": []}}
+            }
+          ],
+          "configuration_version": "1"
+        }
+        JSON_EOF
+
+    - name: Grant execute permission & ensure gradle-wrapper.jar
+      run: |
+        chmod +x android/gradlew
+        curl -sL "https://raw.githubusercontent.com/gradle/gradle/v8.14.3/gradle/wrapper/gradle-wrapper.jar" \
+          -o android/gradle/wrapper/gradle-wrapper.jar
+
+    - name: Build SafetyLink Lite Release APK
+      working-directory: ./android
+      run: |
+        KEYSTORE_ABS="${GITHUB_WORKSPACE}/android/app/safetylink-release.keystore"
+        ./gradlew assembleRelease \
+          -PKEYSTORE_PATH="$KEYSTORE_ABS" \
+          --init-script ../init.gradle \
+          --no-daemon --no-parallel
+        rm -f signing.properties
+
+    - name: Package & Measure SafetyLink Lite APK
+      run: |
+        mkdir -p release-output
+        APK=$(find android -name "*.apk" | grep -v debug | head -1)
+        if [ -z "$APK" ]; then
+          APK=$(find android -name "*.apk" | head -1)
+        fi
+        OUT="release-output/SafetyLink-Lite-v1.1.${{ github.run_number }}-Signed.apk"
+        cp "$APK" "$OUT"
+        ls -lh "$OUT"
+
+    - name: Create GitHub Release (SafetyLink Lite)
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: lite-v1.1.${{ github.run_number }}
+        name: "SafetyLink Lite v1.1.${{ github.run_number }}"
+        prerelease: ${{ github.ref_name == 'beta' }}
+        files: release-output/*.apk
+        body: |
+          ## SafetyLink Lite v1.1.${{ github.run_number }}
+          **Minimal, ultra-lightweight personal safety edition by TM Media Solutions**
+          - Stripped of heavy landing media, enterprise admin consoles, and third-party map SDKs for a dramatically smaller APK footprint.
+          - Includes Hold-to-SOS dial, Safety Walk timer, Safety Circle contacts, Safe & Duress PIN, Low-Power BLE iTAG, Offline Please Call Me (USSD), Immediate Kleva AI Voice, and Medical ICE Passport.
+          - Powered by the canonical native Android `PanicService` engine.
+        generate_release_notes: false
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Publish Lite APK to Cloudflare R2
+      if: env.CF != ''
+      env:
+        CF: ${{ secrets.CF_WORKERS_TOKEN }}
+        ACC: d089bef8b0b58c5d9506b512ec2f63dc
+      run: |
+        APK=$(ls release-output/*.apk | head -1)
+        NAME=$(basename "$APK")
+        VER="1.1.${{ github.run_number }}"
+        SIZE=$(stat -c%s "$APK")
+        DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        BASE="https://api.cloudflare.com/client/v4/accounts/$ACC/r2/buckets/safetylink-releases/objects"
+        for KEY in safetylink-lite-latest.apk "versions-lite/$NAME"; do
+          curl -sS -f -X PUT -H "Authorization: Bearer $CF" -H "Content-Type: application/vnd.android.package-archive" --data-binary @"$APK" "$BASE/$KEY" > /dev/null
+          echo "published $KEY"
+        done
+        curl -s -H "Authorization: Bearer $CF" "$BASE/versions-lite%2Findex.json" -o old.json || true
+        jq -e 'type=="array"' old.json > /dev/null 2>&1 || echo '[]' > old.json
+        jq --arg v "$VER" --arg f "$NAME" --argjson s "$SIZE" --arg d "$DATE" '[{version:$v,file:$f,size:$s,date:$d}] + (map(select(.file != $f))) | .[0:30]' old.json > index.json
+        curl -sS -f -X PUT -H "Authorization: Bearer $CF" -H "Content-Type: application/json" --data-binary @index.json "$BASE/versions-lite%2Findex.json" > /dev/null

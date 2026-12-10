@@ -8,30 +8,27 @@ try {
 import { setupDeepLinks } from './utils/DeepLinkHandler';
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import App from './App.tsx'
-import { ErrorBoundary } from './components/ErrorBoundary'
-import { GlobalFooter } from './components/GlobalFooter'
-import OneSignal from 'react-onesignal'
+import { RootEntry } from './CoreRoot'
 import { Capacitor } from '@capacitor/core'
 import { SplashScreen } from '@capacitor/splash-screen'
 import { useAppStore } from './utils/store'
 import './styles/index.css'
 
-// Tier 1 Google Maps Platform quota & auth error detector (Case A Demo Key defense)
-(window as any).gm_authFailure = () => {
-  window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-};
-const _origConsoleError = console.error;
-console.error = (...args: unknown[]) => {
-  _origConsoleError.apply(console, args);
-  const msg = args.map((a) => String(a)).join(' ');
-  if (msg.includes('OverQuotaMapError') || msg.includes('QuotaExceededError')) {
-    window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-  }
-};
+const isLiteBuild = import.meta.env.VITE_APP_FLAVOR === 'lite';
 
-// Only register service worker on web — not inside Android WebView
-if (!Capacitor.isNativePlatform()) {
+// Tier 1 Google Maps Platform quota & auth error detector (Case A Demo Key defense)
+if (!isLiteBuild) {
+  (window as any).gm_authFailure = () => {
+    window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+  };
+  const _origConsoleError = console.error;
+  console.error = (...args: unknown[]) => {
+    _origConsoleError.apply(console, args);
+    const msg = args.map((a) => String(a)).join(' ');
+    if (msg.includes('OverQuotaMapError') || msg.includes('QuotaExceededError')) {
+      window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+    }
+  };
 }
 
 // Wake lock — Cordova plugin, native only
@@ -53,10 +50,7 @@ if (Capacitor.isNativePlatform()) {
 (window as any).__sl_mounted = true;
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <ErrorBoundary tabName="SafetyLink">
-      <App />
-      <GlobalFooter />
-    </ErrorBoundary>
+    <RootEntry />
   </React.StrictMode>,
 );
 (window as any).slDismissLoader?.();
@@ -64,17 +58,19 @@ if (Capacitor.isNativePlatform()) {
   SplashScreen.hide({ fadeOutDuration: 250 }).catch(() => {});
 }
 
-// OneSignal — web push only, deferred after initial render so it never stalls boot
-if (!Capacitor.isNativePlatform()) {
+// OneSignal — web push only on Core build, deferred after initial render so it never stalls boot
+if (!isLiteBuild && !Capacitor.isNativePlatform()) {
   setTimeout(() => {
-    try {
-      OneSignal.init({
-        appId: 'e7c4fd21-764f-465d-b98f-c44f4489662e',
-        allowLocalhostAsSecureOrigin: true,
-      }).catch(() => {});
-    } catch (e) {
-      console.warn('OneSignal init error ignored:', e);
-    }
+    import('react-onesignal')
+      .then(({ default: OneSignal }) => {
+        OneSignal.init({
+          appId: 'e7c4fd21-764f-465d-b98f-c44f4489662e',
+          allowLocalhostAsSecureOrigin: true,
+        }).catch(() => {});
+      })
+      .catch((e) => {
+        console.warn('OneSignal init error ignored:', e);
+      });
   }, 2500);
 }
 
@@ -85,10 +81,12 @@ try {
   console.warn('DeepLinks init error:', e);
 }
 
-// Start Device Fleet Telemetry & Hardware Node Key Registration
-import('./services/FleetService').then(({ startFleetTelemetry }) => {
-  startFleetTelemetry();
-}).catch(() => {});
+// Start Device Fleet Telemetry & Hardware Node Key Registration (Core build only)
+if (!isLiteBuild) {
+  import('./services/FleetService').then(({ startFleetTelemetry }) => {
+    startFleetTelemetry();
+  }).catch(() => {});
+}
 
 // Check for updates immediately on every app open — runs before login
 import('./services/UpdateService').then(({ checkForUpdate }) => {
