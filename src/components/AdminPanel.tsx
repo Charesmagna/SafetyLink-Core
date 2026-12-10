@@ -753,10 +753,10 @@ export const AdminPanel: React.FC = () => {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-black font-mono text-amber-400 uppercase tracking-wider">
-                  SafetyLink 3D Global Operations Network Globe
+                  SafetyLink Live Command Map &amp; 3D Network Globe
                 </h2>
                 <p className="text-xs text-slate-400 mt-0.5">
-                  Interactive orbital visualization of active organizations, regional PoPs, LEO relay satellites, and live emergency alert arcs.
+                  Real-time satellite &amp; street map with live traffic, active SOS incidents, verified nodes, 3D orbital globe view, and one-tap My Location GPS jump.
                 </p>
               </div>
             </div>
@@ -764,7 +764,7 @@ export const AdminPanel: React.FC = () => {
               <Suspense
                 fallback={
                   <div className="h-[620px] rounded-2xl bg-[#040914] border border-slate-800 flex items-center justify-center text-xs font-mono text-amber-400">
-                    Initializing 3D Command Globe...
+                    Initializing Live Command Map &amp; 3D Globe...
                   </div>
                 }
               >
@@ -783,10 +783,10 @@ export const AdminPanel: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-xs font-black font-mono text-amber-400 uppercase tracking-wider">
-                    Live 3D Network Command Globe
+                    Live Map &amp; 3D Network Command Globe
                   </h3>
                   <p className="text-[11px] text-slate-400">
-                    Click any glowing node tower to focus &amp; inspect organization health or active distress arcs.
+                    Live satellite &amp; traffic map with real incidents and nodes — tap My Location to jump to your GPS position or switch to 3D Globe.
                   </p>
                 </div>
                 <button
