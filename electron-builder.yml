@@ -8,5 +8,16 @@ files:
   - "electron-main.cjs"
   - "package.json"
 win:
-  target: nsis
+  artifactName: "SafetyLink-Setup-${version}-win-${arch}.${ext}"
+  target:
+    - target: nsis
+      arch:
+        - x64
+        - ia32
+        - arm64
   icon: public/logo.png
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true

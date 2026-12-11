@@ -115,44 +115,99 @@ export function Header({ onLogin, onRegisterOrg, onNavigate, activePage = 'home'
               <span>Lite</span>
             </button>
 
-            {/* Download Quick Dropdown (Official Version 1 APK + Windows EXE) */}
+            {/* Download App Menu (APK, APK Lite, EXE, PWA + Other Versions) */}
             <div className="relative hidden sm:block">
               <button
                 type="button"
                 onClick={() => setDownloadMenuOpen((prev) => !prev)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0d1b34] text-slate-700 dark:text-slate-200 hover:border-emerald-500/60 transition-colors"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0d1b34] text-slate-700 dark:text-slate-200 hover:border-emerald-500/60 transition-colors cursor-pointer"
               >
                 <Download size={14} className="text-emerald-600 dark:text-emerald-400" />
-                <span>Get App</span>
+                <span>Download App</span>
                 <ChevronDown size={13} className="opacity-70" />
               </button>
 
               {downloadMenuOpen && (
                 <div
                   onMouseLeave={() => setDownloadMenuOpen(false)}
-                  className="absolute right-0 top-full mt-2 w-72 p-2 rounded-xl bg-white dark:bg-[#0d1b34] border border-slate-200 dark:border-slate-700 shadow-xl z-50 space-y-1.5"
+                  className="absolute right-0 top-full mt-2 w-72 p-2 rounded-xl bg-white dark:bg-[#0d1b34] border border-slate-200 dark:border-slate-700 shadow-xl z-50 space-y-1"
                 >
                   <a
                     href={channels.stable.apkUrl}
                     download={`SafetyLink-${stableTag}.apk`}
                     onClick={() => setDownloadMenuOpen(false)}
-                    className="block px-3 py-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-500/15 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 transition-colors no-underline"
+                    className="block px-3 py-2 rounded-lg bg-emerald-50 dark:bg-emerald-500/15 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 transition-colors no-underline"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-extrabold text-emerald-800 dark:text-emerald-300">SafetyLink APK</span>
+                      <span className="text-xs font-extrabold text-emerald-800 dark:text-emerald-300">APK</span>
                       <span className="text-[10px] font-mono font-bold text-emerald-700 dark:text-emerald-300">{stableTag}</span>
                     </div>
-                    <div className="text-[10.5px] font-mono text-emerald-700/85 dark:text-emerald-400/85 mt-0.5">
-                      Android 8.0+ · Direct Download
+                    <div className="text-[10.5px] font-mono text-emerald-700/85 dark:text-emerald-400/85">
+                      Main Android App · Full Edition
                     </div>
                   </a>
+
+                  <a
+                    href={channels.lite.apkUrl}
+                    download={`SafetyLink-Lite-${channels.lite.version}.apk`}
+                    onClick={() => setDownloadMenuOpen(false)}
+                    className="block px-3 py-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors no-underline"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold text-slate-900 dark:text-white">APK Lite</span>
+                      <span className="text-[10px] font-mono font-bold text-teal-600 dark:text-teal-400">LIGHT</span>
+                    </div>
+                    <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+                      Lightweight Android · Fast SOS
+                    </div>
+                  </a>
+
+                  <a
+                    href={channels.desktopExe.x64Url || channels.desktopExe.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    onClick={() => setDownloadMenuOpen(false)}
+                    className="block px-3 py-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors no-underline"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold text-slate-900 dark:text-white">EXE</span>
+                      <span className="text-[10px] font-mono font-bold text-sky-600 dark:text-sky-400">WINDOWS</span>
+                    </div>
+                    <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+                      Windows Desktop · {channels.desktopExe.version}
+                    </div>
+                  </a>
+
                   <button
                     type="button"
-                    onClick={(e) => handleLinkClick(e, 'download')}
-                    className="w-full text-left px-3 py-2 rounded-lg border-t border-slate-100 dark:border-slate-800 text-xs font-semibold text-emerald-700 dark:text-emerald-400 hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                    onClick={() => {
+                      setDownloadMenuOpen(false);
+                      onLogin?.();
+                    }}
+                    className="w-full text-left block px-3 py-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
                   >
-                    More versions &amp; platforms →
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold text-slate-900 dark:text-white">PWA</span>
+                      <span className="text-[10px] font-mono font-bold text-indigo-600 dark:text-indigo-400">WEB / iOS</span>
+                    </div>
+                    <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400">
+                      Instant Web App · No Install Needed
+                    </div>
                   </button>
+
+                  <div className="pt-1 mt-1 border-t border-slate-100 dark:border-slate-800">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        try { sessionStorage.setItem('sl_download_tab', 'other'); } catch {}
+                        window.dispatchEvent(new CustomEvent('sl-open-download-tab', { detail: 'other' }));
+                        handleLinkClick(e, 'download');
+                      }}
+                      className="w-full text-left px-3 py-2 rounded-lg text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 cursor-pointer transition-colors"
+                    >
+                      Other Versions (32-bit, ARM, Tablets, iOS) →
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -218,20 +273,51 @@ export function Header({ onLogin, onRegisterOrg, onNavigate, activePage = 'home'
               ))}
             </div>
 
-            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 gap-2">
-              <a
-                href={channels.stable.apkUrl}
-                download={`SafetyLink-${stableTag}.apk`}
-                className="w-full py-2.5 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold text-center no-underline"
-              >
-                Download SafetyLink APK ({stableTag})
-              </a>
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                <a
+                  href={channels.stable.apkUrl}
+                  download={`SafetyLink-${stableTag}.apk`}
+                  className="py-2.5 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold text-center no-underline"
+                >
+                  APK ({stableTag})
+                </a>
+                <a
+                  href={channels.lite.apkUrl}
+                  download={`SafetyLink-Lite-${channels.lite.version}.apk`}
+                  className="py-2.5 px-3 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold text-center no-underline"
+                >
+                  APK Lite
+                </a>
+                <a
+                  href={channels.desktopExe.x64Url || channels.desktopExe.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="py-2.5 px-3 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold text-center no-underline"
+                >
+                  EXE (Windows)
+                </a>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onLogin?.();
+                  }}
+                  className="py-2.5 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold text-center cursor-pointer"
+                >
+                  PWA (Web)
+                </button>
+              </div>
               <button
                 type="button"
-                onClick={(e) => handleLinkClick(e, 'download')}
-                className="w-full py-2 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-emerald-700 dark:text-emerald-400 text-xs font-bold text-center"
+                onClick={(e) => {
+                  try { sessionStorage.setItem('sl_download_tab', 'other'); } catch {}
+                  window.dispatchEvent(new CustomEvent('sl-open-download-tab', { detail: 'other' }));
+                  handleLinkClick(e, 'download');
+                }}
+                className="w-full py-2 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-emerald-700 dark:text-emerald-400 text-xs font-bold text-center cursor-pointer"
               >
-                More versions &amp; platforms →
+                Other Versions (32-bit, ARM, Tablets, iOS) →
               </button>
             </div>
 

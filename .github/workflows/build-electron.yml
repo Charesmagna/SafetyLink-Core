@@ -1,8 +1,9 @@
-name: Build Windows EXE
+name: Build Windows EXE (64-bit, 32-bit & ARM64)
 on:
   push:
     branches:
       - main
+      - beta
   workflow_dispatch:
 
 jobs:
@@ -40,13 +41,18 @@ jobs:
           VITE_APP_VERSION: ${{ steps.version.outputs.version }}
         run: npm run build
 
-      - name: Build EXE
+      - name: Build Windows 64-bit (x64), 32-bit (ia32) & ARM64 Installers
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx electron-builder --win --x64 --publish never -c.extraMetadata.main=electron-main.cjs -c.extraMetadata.version=${{ steps.version.outputs.version }}
+        run: |
+          npx electron-builder --win --x64 --ia32 --arm64 --publish never \
+            -c.extraMetadata.main=electron-main.cjs \
+            -c.extraMetadata.version=${{ steps.version.outputs.version }}
+          echo "=== Built Windows Installers ==="
+          ls -lh electron-dist/*.exe
 
-      - name: Upload beta Windows build for review
+      - name: Upload beta Windows builds for review
         if: github.ref == 'refs/heads/beta'
         uses: actions/upload-artifact@v4
         with:
@@ -54,12 +60,36 @@ jobs:
           path: electron-dist/*.exe
           if-no-files-found: error
 
-      - name: Create Release
+      - name: Create Release (All Windows Architectures)
         uses: softprops/action-gh-release@v2
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
         with:
           tag_name: ${{ steps.version.outputs.tag }}
-          name: "SafetyLink Core ${{ steps.version.outputs.tag }}"
+          name: "SafetyLink Core ${{ steps.version.outputs.tag }} (Windows x64 / 32-bit / ARM64)"
           files: electron-dist/*.exe
           draft: false
-          prerelease: false
+          prerelease: ${{ github.ref == 'refs/heads/beta' }}
+
+      - name: Publish Windows Installers to Cloudflare R2
+        if: env.CF != '' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+        env:
+          CF: ${{ secrets.CF_WORKERS_TOKEN }}
+          ACC: d089bef8b0b58c5d9506b512ec2f63dc
+        run: |
+          BASE="https://api.cloudflare.com/client/v4/accounts/$ACC/r2/buckets/safetylink-releases/objects"
+          upload_arch() {
+            local pattern="$1"
+            local r2key="$2"
+            local f
+            f=$(ls electron-dist/*${pattern}*.exe 2>/dev/null | head -1 || true)
+            if [ -n "$f" ] && [ -f "$f" ]; then
+              curl -sS -f -X PUT \
+                -H "Authorization: Bearer $CF" \
+                -H "Content-Type: application/vnd.microsoft.portable-executable" \
+                --data-binary @"$f" "$BASE/$r2key" > /dev/null
+              echo "Published $r2key from $(basename "$f")"
+            fi
+          }
+          upload_arch "x64" "safetylink-win-x64-latest.exe"
+          upload_arch "ia32" "safetylink-win-ia32-latest.exe"
+          upload_arch "arm64" "safetylink-win-arm64-latest.exe"

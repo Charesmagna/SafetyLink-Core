@@ -20,6 +20,10 @@ import {
   resolveFreeNewsArticleUrl,
 } from './safety-feed';
 import { executeDeepFindTool } from './deepfind';
+import {
+  forwardThingsBoardTelemetry,
+  resolveThingsBoardConfig,
+} from './thingsboard';
 // SafetyLink Cloudflare Worker — Full Backend
 // Hono framework, D1 database, all emergency dispatch routes
 
@@ -109,6 +113,14 @@ export interface Env {
   RAIN_GATEWAY_MSISDN?: string;
   RECAPTCHA_SECRET: string;
   GEMINI_API_KEY?: string;
+  // ThingsBoard Cloud IoT Telemetry (server-side secrets only)
+  THINGSBOARD_HTTP_INTEGRATION_KEY?: string;
+  THINGSBOARD_HTTP_INTEGRATION_URL?: string;
+  THINGSBOARD_DEVICE_TOKEN?: string;
+  THINGSBOARD_ACCESS_TOKEN?: string;
+  THINGSBOARD_HOST?: string;
+  THINGSBOARD_HTTP_HEADER_NAME?: string;
+  THINGSBOARD_HTTP_HEADER_VALUE?: string;
 }
 
 export interface Variables {
@@ -555,6 +567,26 @@ const dl = (key: string, file: string, fallbackKey?: string) => async (c: any) =
 };
 app.get('/download/beta/safetylink.apk', dl('safetylink-beta-latest.apk', 'SafetyLink-Beta.apk', 'safetylink-latest.apk'));
 app.get('/download/v1/safetylink.apk', dl('safetylink-latest.apk', 'SafetyLink.apk', 'safetylink-v1-latest.apk'));
+app.get('/download/lite/safetylink-lite.apk', dl('safetylink-lite-latest.apk', 'SafetyLink-Lite.apk'));
+
+const dlExe = (key: string, file: string, fallbackKey?: string) => async (c: any) => {
+  const releases = (c.env as any).RELEASES;
+  const obj = (await releases?.get(key)) || (fallbackKey ? await releases?.get(fallbackKey) : null);
+  if (!obj) {
+    return c.redirect('https://github.com/Charesmagna/SafetyLink-Core/releases', 302);
+  }
+  return new Response(obj.body, {
+    headers: {
+      'Content-Type': 'application/vnd.microsoft.portable-executable',
+      'Content-Disposition': `attachment; filename="${file}"`,
+      'Content-Length': String(obj.size),
+      'Cache-Control': 'no-cache',
+    },
+  });
+};
+app.get('/download/windows/x64', dlExe('safetylink-win-x64-latest.exe', 'SafetyLink-Setup-win-x64.exe'));
+app.get('/download/windows/ia32', dlExe('safetylink-win-ia32-latest.exe', 'SafetyLink-Setup-win-ia32.exe'));
+app.get('/download/windows/arm64', dlExe('safetylink-win-arm64-latest.exe', 'SafetyLink-Setup-win-arm64.exe'));
 
 app.get('/download/safetylink.apk', async (c) => {
   const obj: any = (await (c.env as any).RELEASES?.get('safetylink-latest.apk')) || (await (c.env as any).RELEASES?.get('safetylink-v1-latest.apk'));
@@ -587,21 +619,31 @@ app.get('/download/v2/safetylink.apk', async (c) => {
 });
 
 app.get('/api/app/latest', async (c) => {
-  const [v1Obj, betaObj]: any[] = await Promise.all([
+  const [v1Obj, betaObj, liteObj]: any[] = await Promise.all([
     (c.env as any).RELEASES?.get('versions/index.json'),
     (c.env as any).RELEASES?.get('versions-beta/index.json'),
+    (c.env as any).RELEASES?.get('versions-lite/index.json'),
   ]);
   const v1List = v1Obj ? await v1Obj.json().catch(() => []) : [];
   const betaList = betaObj ? await betaObj.json().catch(() => []) : [];
+  const liteList = liteObj ? await liteObj.json().catch(() => []) : [];
   const latest = Array.isArray(v1List) && v1List.length > 0 ? v1List[0] : (Array.isArray(betaList) && betaList.length > 0 ? betaList[0] : null);
   const latestBeta = Array.isArray(betaList) && betaList.length > 0 ? betaList[0] : latest;
+  const latestLite = Array.isArray(liteList) && liteList.length > 0 ? liteList[0] : null;
   return c.json({
     version: latest?.version || '1.1',
     channel: 'official',
     apkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk',
     downloadUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/safetylink.apk',
+    liteApkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/lite/safetylink-lite.apk',
+    liteVersion: latestLite?.version || latest?.version || '1.1',
     betaApkUrl: 'https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/beta/safetylink.apk',
     betaVersion: latestBeta?.version || latest?.version || '1.1',
+    windows: {
+      x64Url: 'https://api.safetylink.online/download/windows/x64',
+      ia32Url: 'https://api.safetylink.online/download/windows/ia32',
+      arm64Url: 'https://api.safetylink.online/download/windows/arm64',
+    },
     notes: 'SafetyLink Official Release',
     date: latest?.date || new Date().toISOString()
   });
@@ -1956,6 +1998,25 @@ app.post('/api/panic', async (c) => {
     preferFcmOnline: Boolean(body.preferFcmOnline),
     smsCooldownMinutes: typeof body.smsCooldownMinutes === 'number' ? body.smsCooldownMinutes : 5,
   });
+
+  // Non-blocking ThingsBoard Cloud IoT telemetry forward (never delays or blocks emergency dispatch)
+  if (resolveThingsBoardConfig(c.env).configured) {
+    c.executionCtx.waitUntil(
+      forwardThingsBoardTelemetry(c.env, {
+        installationId: body.deviceId || body.installationId || userId || callerNumber || 'worker-sos',
+        event: 'panic',
+        incidentId: body.incidentId || body.id,
+        orgId: orgId || 'INDIVIDUAL',
+        triggeredBy: callerName || callerNumber || userId || 'SafetyLink User',
+        lat: typeof lat === 'number' ? lat : undefined,
+        lng: typeof lng === 'number' ? lng : undefined,
+        description: body.description || `SOS at ${address}`,
+        source: body.source || 'WORKER_PANIC_DISPATCH',
+        isTest: false,
+      }).catch((err) => console.warn('[ThingsBoard Panic Forward]', err))
+    );
+  }
+
   return c.json({ ok: results.some(r => r.ok), address, results });
 });
 
@@ -1975,6 +2036,53 @@ app.post('/api/incidents', async (c) => {
   return c.json({ ok: true, id, status: 'RECORDED' });
 });
 
+// ── THINGSBOARD CLOUD HTTP / DEVICE TELEMETRY BRIDGE ──────────────────────────
+app.get('/api/iot/thingsboard/status', (c) => {
+  const cfg = resolveThingsBoardConfig(c.env);
+  return c.json({
+    configured: cfg.configured,
+    integrationMode: cfg.mode,
+    deviceIdentityModel: 'per-installation',
+    host: cfg.host,
+    secretEnvVar: cfg.secretEnvVar,
+    browserStorageAllowed: false,
+    backendSource: 'cloudflare-worker',
+    ...(cfg.configError ? { configError: cfg.configError } : {}),
+  });
+});
+
+app.post('/api/iot/thingsboard/test', async (c) => {
+  const body = await c.req.json().catch(() => ({})) as any;
+  const result = await forwardThingsBoardTelemetry(c.env, {
+    installationId: body?.installationId || body?.deviceId || body?.nodeKey,
+    orgId: body?.orgId || 'ADMIN_TEST',
+    triggeredBy: body?.triggeredBy || 'Super Admin Diagnostic',
+    description: body?.description,
+    source: body?.source || 'ADMIN_DIAGNOSTIC_TEST',
+    isTest: true,
+  });
+  const statusCode = result.ok ? 200 : result.status === 'UNCONFIGURED' ? 503 : 502;
+  return c.json({ ...result, backendSource: 'cloudflare-worker' }, statusCode as any);
+});
+
+app.post('/api/iot/thingsboard/telemetry', async (c) => {
+  const body = await c.req.json().catch(() => ({})) as any;
+  const result = await forwardThingsBoardTelemetry(c.env, {
+    installationId: body?.installationId || body?.deviceId || body?.nodeKey,
+    event: body?.event,
+    incidentId: body?.incidentId,
+    orgId: body?.orgId,
+    triggeredBy: body?.triggeredBy,
+    lat: typeof body?.lat === 'number' ? body.lat : (typeof body?.latitude === 'number' ? body.latitude : undefined),
+    lng: typeof body?.lng === 'number' ? body.lng : (typeof body?.longitude === 'number' ? body.longitude : undefined),
+    description: body?.description,
+    source: body?.source || 'SAFETYLINK_CLIENT_BRIDGE',
+    isTest: false,
+  });
+  const statusCode = result.ok ? 200 : result.status === 'UNCONFIGURED' ? 503 : 502;
+  return c.json({ ...result, backendSource: 'cloudflare-worker' }, statusCode as any);
+});
+
 // Which providers have keys loaded (no secret values returned)
 app.get('/api/health/providers', (c) => c.json({
   smsgate: !!(c.env.SMSGATE_USERNAME && c.env.SMSGATE_PASSWORD),
@@ -1984,6 +2092,7 @@ app.get('/api/health/providers', (c) => c.json({
   africasTalking: !!(c.env.AT_API_KEY && c.env.AT_USERNAME),
   bland: !!(c.env.BLAND_API_KEY && c.env.BLAND_API_KEY !== 'not_provided'),
   fcm: !!(c.env as any).FCM_SERVICE_ACCOUNT,
+  thingsboard: resolveThingsBoardConfig(c.env).configured,
   responseCentre: !!c.env.RESPONSE_CENTRE_NUMBER,
   redis: !!(c.env.UPSTASH_REDIS_REST_URL && c.env.UPSTASH_REDIS_REST_TOKEN),
   alertsEnabled: c.env.ALERTS_ENABLED !== 'false',
@@ -2295,6 +2404,69 @@ app.post('/api/pcm/heartbeat', async (c) => {
 app.get('/api/pcm/health', async (c) => {
   const outcome = await getGatewayHealth(c.env);
   return c.json(outcome.json, outcome.status as any);
+});
+
+// Isolated admin-only SMSGate live test (never dials Response Centre or VAPI)
+app.post('/api/smsgate/test', async (c) => {
+  if (!(await adminAuthorised(c.env, c.req.raw))) {
+    return c.json({ ok: false, error: 'Unauthorised' }, 401 as any);
+  }
+  const sgCfg = resolveSmsGateConfig(c.env as any);
+  if (!sgCfg.configured) {
+    return c.json({ ok: false, state: 'UNCONFIGURED', error: 'SMSGATE_USERNAME / SMSGATE_PASSWORD not set on Worker.' }, 503 as any);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as any;
+  const to = normalizePhone(String(body.phone || body.to || '+27680079911'));
+  if (!/^\+\d{9,15}$/.test(to)) {
+    return c.json({ ok: false, error: 'Valid E.164 destination phone required (e.g. +27680079911).' }, 400 as any);
+  }
+  const requestedSim = /^[12]$/.test(String(body.simNumber || '')) ? Number(body.simNumber) : sgCfg.simNumber;
+  const text = String(body.message || `SafetyLink live SMSGate test (${new Date().toISOString().slice(11, 19)} UTC).`).slice(0, 240);
+  try {
+    const sgRes = await fetch(sgCfg.messagesUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Basic ' + btoa(`${sgCfg.username}:${sgCfg.password}`),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        textMessage: { text },
+        phoneNumbers: [to],
+        ...(sgCfg.deviceId ? { deviceId: sgCfg.deviceId } : {}),
+        ...(requestedSim ? { simNumber: requestedSim } : {}),
+        withDeliveryReport: false,
+        ttl: 300,
+        priority: 100,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    const raw = await sgRes.text().catch(() => '');
+    let parsed: any = {};
+    try { parsed = raw ? JSON.parse(raw) : {}; } catch {}
+    const msgId = parsed?.id || parsed?.messageId || null;
+    if (sgRes.ok && msgId) {
+      await recordSmsGateOutbox(c.env as any, {
+        messageId: String(msgId),
+        recipientPhone: to,
+        smsBody: text,
+        simNumber: requestedSim,
+      }).catch(() => {});
+    }
+    return c.json({
+      ok: sgRes.ok,
+      state: sgRes.ok ? 'QUEUED' : 'FAILED',
+      httpStatus: sgRes.status,
+      messageId: msgId,
+      to,
+      simNumber: requestedSim ?? 'APP_DEFAULT',
+      deviceId: sgCfg.deviceId || 'DEFAULT',
+      detail: sgRes.ok
+        ? 'Accepted by SMSGate Cloud (QUEUED). Handset delivery confirmation arrives via sms:sent / sms:delivered / sms:failed webhook.'
+        : raw.slice(0, 220),
+    }, (sgRes.ok ? 200 : 502) as any);
+  } catch (err: any) {
+    return c.json({ ok: false, state: 'FAILED', error: String(err?.message || err) }, 502 as any);
+  }
 });
 
 const safeEq = (a: string, b: string): boolean => {

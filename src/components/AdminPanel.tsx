@@ -126,13 +126,17 @@ export const AdminPanel: React.FC = () => {
     setTbTestMessage('');
     const res = await sendTestEventDetailed('SUPER_ADMIN_PANEL');
     if (res.ok) {
+      const modeLabel =
+        res.mode === 'THINGSBOARD_CLOUD_DEVICE_TELEMETRY'
+          ? 'ThingsBoard Device Telemetry API'
+          : 'ThingsBoard Cloud HTTP Integration';
       setTbTestStatus('ok');
-      setTbTestMessage(`Delivered to ThingsBoard Cloud HTTP Integration as ${res.deviceName || tbInstallDeviceId} (HTTP ${res.upstreamStatus || 200}).`);
-      addAuditLog('SYSTEM', 'INFO', 'ThingsBoard Cloud HTTP test event delivered', `Device: ${res.deviceName || tbInstallDeviceId}`);
+      setTbTestMessage(`Delivered to ${modeLabel} (${res.host || tbStatus?.host || 'thingsboard.cloud'}) as ${res.deviceName || tbInstallDeviceId} (HTTP ${res.upstreamStatus || 200}).`);
+      addAuditLog('SYSTEM', 'INFO', 'ThingsBoard Cloud test event delivered', `Device: ${res.deviceName || tbInstallDeviceId} via ${res.backendSource || 'backend'}`);
     } else {
       setTbTestStatus('fail');
-      setTbTestMessage(res.error || 'ThingsBoard Cloud delivery failed.');
-      addAuditLog('SYSTEM', 'WARN', 'ThingsBoard Cloud HTTP test event failed', res.error || res.status);
+      setTbTestMessage(res.error || `ThingsBoard Cloud delivery failed (${res.status || 'ERROR'}${res.upstreamStatus ? ` · HTTP ${res.upstreamStatus}` : ''}).`);
+      addAuditLog('SYSTEM', 'WARN', 'ThingsBoard Cloud test event failed', res.error || res.status);
     }
     getThingsBoardStatus().then(setTbStatus).catch(() => {});
   };
@@ -980,8 +984,21 @@ export const AdminPanel: React.FC = () => {
               </div>
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-950/70 border border-slate-800 rounded-xl p-3">
                 <div className="text-[11px] font-mono text-slate-400 space-y-0.5">
-                  <div>Mode: <span className="text-slate-200">HTTP Integration · Per-Installation Identity</span></div>
-                  <div>Device ID: <span className="text-cyan-300">{tbInstallDeviceId}</span> · Host: <span className="text-slate-200">{tbStatus?.host || 'thingsboard.cloud'}</span></div>
+                  <div>
+                    Mode:{' '}
+                    <span className="text-slate-200">
+                      {tbStatus?.integrationMode === 'THINGSBOARD_CLOUD_DEVICE_TELEMETRY'
+                        ? 'Device Telemetry API'
+                        : 'HTTP Integration · Per-Installation Identity'}
+                    </span>
+                  </div>
+                  <div>
+                    Device ID: <span className="text-cyan-300">{tbInstallDeviceId}</span> · Host:{' '}
+                    <span className="text-slate-200">{tbStatus?.host || 'thingsboard.cloud'}</span>
+                    {tbStatus?.secretEnvVar ? (
+                      <> · Secret: <span className="text-emerald-300">{tbStatus.secretEnvVar}</span></>
+                    ) : null}
+                  </div>
                 </div>
                 <button
                   disabled={tbTestStatus === 'sending'}
@@ -991,6 +1008,11 @@ export const AdminPanel: React.FC = () => {
                   {tbTestStatus === 'sending' ? 'VERIFYING...' : 'RUN LIVE SERVER TEST'}
                 </button>
               </div>
+              {tbStatus?.workerRouteMissing && tbTestStatus === 'idle' && (
+                <p className="text-[10px] text-amber-400 font-mono">
+                  ⚠ Worker bridge update pending deployment to api.safetylink.online. Publish the Worker via GitHub Publisher below, then click RUN LIVE SERVER TEST.
+                </p>
+              )}
               {tbTestStatus === 'ok' && <p className="text-[10px] text-emerald-400 font-mono">✓ {tbTestMessage}</p>}
               {tbTestStatus === 'fail' && <p className="text-[10px] text-amber-400 font-mono">✗ {tbTestMessage}</p>}
             </div>
@@ -3074,8 +3096,16 @@ export const AdminPanel: React.FC = () => {
 
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-slate-950/70 border border-slate-800 rounded-2xl p-4">
                 <div className="text-xs font-mono text-slate-400 space-y-1">
-                  <div>Secret Key Var: <span className="text-emerald-300">THINGSBOARD_HTTP_INTEGRATION_KEY</span></div>
-                  <div>Endpoint Host: <span className="text-slate-200">{tbStatus?.host || 'thingsboard.cloud'}</span> · Identity: <span className="text-cyan-300">{tbInstallDeviceId}</span></div>
+                  <div>
+                    Secret Key Var:{' '}
+                    <span className="text-emerald-300">
+                      {tbStatus?.secretEnvVar || 'THINGSBOARD_HTTP_INTEGRATION_KEY'}
+                    </span>
+                  </div>
+                  <div>
+                    Endpoint Host: <span className="text-slate-200">{tbStatus?.host || 'thingsboard.cloud'}</span> · Identity:{' '}
+                    <span className="text-cyan-300">{tbInstallDeviceId}</span>
+                  </div>
                 </div>
                 <button
                   onClick={handleRunThingsBoardTest}
@@ -3089,6 +3119,11 @@ export const AdminPanel: React.FC = () => {
                   {tbTestStatus === 'sending' ? 'VERIFYING...' : tbTestStatus === 'ok' ? 'LIVE EVENT DELIVERED ✓' : tbTestStatus === 'fail' ? 'DELIVERY FAILED' : 'TEST LIVE BRIDGE'}
                 </button>
               </div>
+              {tbStatus?.workerRouteMissing && !tbTestMessage && (
+                <p className="text-[11px] font-mono text-amber-400">
+                  ⚠ Worker bridge routes are not yet deployed on api.safetylink.online. Publish the Worker first, then click TEST LIVE BRIDGE.
+                </p>
+              )}
               {tbTestMessage && (
                 <p className={`text-[11px] font-mono ${tbTestStatus === 'ok' ? 'text-emerald-400' : 'text-amber-400'}`}>
                   {tbTestMessage}

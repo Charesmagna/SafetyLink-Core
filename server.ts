@@ -480,31 +480,71 @@ app.use(cors({
     ]);
 
     let foundGhTesting = false;
+    let exeX64Url = "https://api.safetylink.online/download/windows/x64";
+    let exeIa32Url = "https://api.safetylink.online/download/windows/ia32";
+    let exeArm64Url = "https://api.safetylink.online/download/windows/arm64";
+    let liteTag = stableTag;
+    let liteApkUrl = "https://safetylink-api.tshilidzi-mukwevho54.workers.dev/download/lite/safetylink-lite.apk";
+    let liteGithubUrl = "https://github.com/Charesmagna/SafetyLink-Core/releases";
+    let liteSizeMb = 14.5;
+    let litePublishedAt = stablePublishedAt;
+
     if (ghResult.status === "fulfilled" && Array.isArray(ghResult.value)) {
       const releases = ghResult.value as any[];
       let foundStable = false;
+      let foundLite = false;
       let foundExe = false;
+      let foundIa32 = false;
+      let foundArm64 = false;
 
       for (const rel of releases) {
         if (!rel || rel.draft || !Array.isArray(rel.assets)) continue;
         const apk = rel.assets.find(
           (a: any) => typeof a?.name === "string" && a.name.toLowerCase().endsWith(".apk")
         );
-        const exe = rel.assets.find(
+        const exeAssets = rel.assets.filter(
           (a: any) => typeof a?.name === "string" && a.name.toLowerCase().endsWith(".exe")
         );
 
-        if (exe?.browser_download_url && !foundExe) {
-          foundExe = true;
-          exeTag = normalizeTag(rel.tag_name, exeTag);
-          exeUrl = String(exe.browser_download_url);
+        for (const exe of exeAssets) {
+          const lower = String(exe.name || "").toLowerCase();
+          if (/(ia32|win32|x86|32bit|32-bit)/i.test(lower)) {
+            if (!foundIa32) {
+              foundIa32 = true;
+              exeIa32Url = String(exe.browser_download_url);
+            }
+          } else if (/(arm64|aarch64)/i.test(lower)) {
+            if (!foundArm64) {
+              foundArm64 = true;
+              exeArm64Url = String(exe.browser_download_url);
+            }
+          } else if (!foundExe) {
+            foundExe = true;
+            exeTag = normalizeTag(rel.tag_name, exeTag);
+            exeUrl = String(exe.browser_download_url);
+            exeX64Url = String(exe.browser_download_url);
+          }
         }
 
         if (apk?.browser_download_url) {
-          const tag = normalizeTag(rel.tag_name, localVersion);
+          const rawTag = String(rel.tag_name || "");
+          const isLite = /lite/i.test(rawTag) || /lite/i.test(String(apk.name || ""));
+          const tag = normalizeTag(rawTag.replace(/^lite-/i, ""), localVersion);
           const buildNumber = extractBuildCode(tag);
           const sizeMb = typeof apk.size === "number" ? Math.round((apk.size / (1024 * 1024)) * 10) / 10 : null;
           const isPre = Boolean(rel.prerelease) || /beta|rc|alpha|test/i.test(tag);
+
+          if (isLite) {
+            if (!foundLite) {
+              foundLite = true;
+              liteTag = tag;
+              liteApkUrl = String(apk.browser_download_url);
+              liteGithubUrl = String(apk.browser_download_url);
+              if (sizeMb) liteSizeMb = sizeMb;
+              litePublishedAt = String(rel.published_at || litePublishedAt);
+            }
+            continue;
+          }
 
           recentReleases.push({
             tag,
@@ -545,6 +585,9 @@ app.use(cors({
           stableTag = wStable;
           if (wv.date || wv.v1?.updatedAt) stablePublishedAt = String(wv.date || wv.v1.updatedAt);
         }
+      }
+      if (wv?.liteVersion) {
+        liteTag = normalizeTag(wv.liteVersion, liteTag);
       }
       const workerBeta = wv?.betaVersion || wv?.beta?.version;
       if (workerBeta) {
@@ -588,13 +631,24 @@ app.use(cors({
       syncedAt: new Date().toISOString(),
       stable: {
         channel: "v1",
-        label: "SafetyLink APK",
+        label: "SafetyLink APK (Main)",
         version: stableTag,
         buildNumber: stableBuild,
         apkUrl: localApkUrl,
         githubAssetUrl: stableGithubUrl,
         sizeMb: stableSizeMb,
         publishedAt: stablePublishedAt,
+        branch: "main",
+      },
+      lite: {
+        channel: "lite",
+        label: "SafetyLink Lite APK",
+        version: liteTag,
+        buildNumber: extractBuildCode(liteTag),
+        apkUrl: liteApkUrl,
+        githubAssetUrl: liteGithubUrl,
+        sizeMb: liteSizeMb,
+        publishedAt: litePublishedAt,
         branch: "main",
       },
       testing: {
@@ -613,6 +667,9 @@ app.use(cors({
         version: exeTag,
         buildNumber: extractBuildCode(exeTag),
         url: exeUrl,
+        x64Url: exeX64Url,
+        ia32Url: exeIa32Url,
+        arm64Url: exeArm64Url,
       },
       recentReleases: recentReleases.slice(0, 6),
     };
@@ -621,51 +678,177 @@ app.use(cors({
     return res.json(payload);
   });
 
-  // --- Secure Server-Side ThingsBoard Cloud HTTP Integration Proxy ---
-  // Credentials live ONLY in server-side env vars (THINGSBOARD_HTTP_INTEGRATION_KEY).
-  // One ThingsBoard device identity per SafetyLink installation (deviceName = installationId).
-  const resolveThingsBoardEndpoint = (): { configured: boolean; endpoint: string | null; host: string } => {
-    const rawKey = String(process.env.THINGSBOARD_HTTP_INTEGRATION_KEY || "").trim();
-    const rawUrl = String(process.env.THINGSBOARD_HTTP_INTEGRATION_URL || "").trim();
+  // --- Secure Server-Side ThingsBoard Cloud HTTP / Device Telemetry Proxy ---
+  // Credentials live ONLY in server-side env vars / Cloudflare Worker secrets.
+  // Supports both ThingsBoard HTTP Integration (key or full URL) and Device Access Token telemetry API.
+  const WORKER_THINGSBOARD_ORIGIN = "https://api.safetylink.online";
+  const isAllowedThingsBoardHost = (hostname: string): boolean => {
+    const lower = hostname.toLowerCase();
+    return (
+      lower === "thingsboard.cloud" ||
+      lower === "eu.thingsboard.cloud" ||
+      lower.endsWith(".thingsboard.cloud")
+    );
+  };
 
-    if (rawUrl) {
+  const resolveThingsBoardEndpoint = (): {
+    configured: boolean;
+    endpoint: string | null;
+    host: string;
+    mode: "THINGSBOARD_CLOUD_HTTP_INTEGRATION" | "THINGSBOARD_CLOUD_DEVICE_TELEMETRY";
+    secretEnvVar: string;
+    configError?: string;
+    customHeaderName?: string;
+    customHeaderValue?: string;
+  } => {
+    const rawHost = String(process.env.THINGSBOARD_HOST || "")
+      .trim()
+      .replace(/^https?:\/\//i, "")
+      .replace(/\/.*$/, "")
+      .toLowerCase();
+    const host = rawHost && isAllowedThingsBoardHost(rawHost) ? rawHost : "thingsboard.cloud";
+    const customHeaderName = String(process.env.THINGSBOARD_HTTP_HEADER_NAME || "").trim();
+    const customHeaderValue = String(process.env.THINGSBOARD_HTTP_HEADER_VALUE || "").trim();
+    const headerExtra =
+      customHeaderName && customHeaderValue ? { customHeaderName, customHeaderValue } : {};
+
+    const parseExplicit = (rawUrl: string, secretEnvVar: string) => {
       try {
         const parsed = new URL(rawUrl);
-        const allowedHost =
-          parsed.protocol === "https:" &&
-          (parsed.hostname === "thingsboard.cloud" ||
-            parsed.hostname === "eu.thingsboard.cloud" ||
-            parsed.hostname.endsWith(".thingsboard.cloud"));
-        if (allowedHost) {
-          return { configured: true, endpoint: parsed.toString(), host: parsed.hostname };
+        if (parsed.protocol !== "https:" || !isAllowedThingsBoardHost(parsed.hostname)) {
+          return {
+            configured: false,
+            endpoint: null,
+            host: "disallowed-host",
+            mode: "THINGSBOARD_CLOUD_HTTP_INTEGRATION" as const,
+            secretEnvVar,
+            configError: "ThingsBoard URL must use HTTPS on thingsboard.cloud or eu.thingsboard.cloud.",
+          };
         }
+        const isDeviceTelemetry = /\/api\/v1\/[^/]+\/telemetry\/?$/i.test(parsed.pathname);
+        return {
+          configured: true,
+          endpoint: parsed.toString(),
+          host: parsed.hostname,
+          mode: isDeviceTelemetry
+            ? ("THINGSBOARD_CLOUD_DEVICE_TELEMETRY" as const)
+            : ("THINGSBOARD_CLOUD_HTTP_INTEGRATION" as const),
+          secretEnvVar,
+          ...headerExtra,
+        };
       } catch {
-        return { configured: false, endpoint: null, host: "invalid-url" };
+        return {
+          configured: false,
+          endpoint: null,
+          host: "invalid-url",
+          mode: "THINGSBOARD_CLOUD_HTTP_INTEGRATION" as const,
+          secretEnvVar,
+          configError: `${secretEnvVar} is not a valid HTTPS URL.`,
+        };
       }
-      return { configured: false, endpoint: null, host: "disallowed-host" };
+    };
+
+    const rawUrl = String(process.env.THINGSBOARD_HTTP_INTEGRATION_URL || "").trim();
+    if (rawUrl) return parseExplicit(rawUrl, "THINGSBOARD_HTTP_INTEGRATION_URL");
+
+    const rawKey = String(process.env.THINGSBOARD_HTTP_INTEGRATION_KEY || "").trim();
+    if (rawKey) {
+      if (/^https?:\/\//i.test(rawKey)) return parseExplicit(rawKey, "THINGSBOARD_HTTP_INTEGRATION_KEY");
+      return {
+        configured: true,
+        endpoint: `https://${host}/api/v1/integrations/http/${encodeURIComponent(rawKey)}`,
+        host,
+        mode: "THINGSBOARD_CLOUD_HTTP_INTEGRATION",
+        secretEnvVar: "THINGSBOARD_HTTP_INTEGRATION_KEY",
+        ...headerExtra,
+      };
     }
 
-    if (!rawKey) {
-      return { configured: false, endpoint: null, host: "thingsboard.cloud" };
+    const deviceToken = String(
+      process.env.THINGSBOARD_DEVICE_TOKEN || process.env.THINGSBOARD_ACCESS_TOKEN || ""
+    ).trim();
+    if (deviceToken) {
+      if (/^https?:\/\//i.test(deviceToken)) return parseExplicit(deviceToken, "THINGSBOARD_DEVICE_TOKEN");
+      return {
+        configured: true,
+        endpoint: `https://${host}/api/v1/${encodeURIComponent(deviceToken)}/telemetry`,
+        host,
+        mode: "THINGSBOARD_CLOUD_DEVICE_TELEMETRY",
+        secretEnvVar: process.env.THINGSBOARD_DEVICE_TOKEN
+          ? "THINGSBOARD_DEVICE_TOKEN"
+          : "THINGSBOARD_ACCESS_TOKEN",
+        ...headerExtra,
+      };
     }
 
-    const safeKey = encodeURIComponent(rawKey);
     return {
-      configured: true,
-      endpoint: `https://thingsboard.cloud/api/v1/integrations/http/${safeKey}`,
-      host: "thingsboard.cloud",
+      configured: false,
+      endpoint: null,
+      host,
+      mode: "THINGSBOARD_CLOUD_HTTP_INTEGRATION",
+      secretEnvVar: "THINGSBOARD_HTTP_INTEGRATION_KEY",
     };
   };
 
-  app.get("/api/iot/thingsboard/status", (_req, res) => {
+  const proxyThingsBoardToWorker = async (
+    path: string,
+    method: "GET" | "POST",
+    body?: Record<string, unknown>
+  ): Promise<{ ok: boolean; status: number; data: any } | null> => {
+    try {
+      const upstream = await fetch(`${WORKER_THINGSBOARD_ORIGIN}${path}`, {
+        method,
+        headers: {
+          Accept: "application/json",
+          ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
+        },
+        ...(method === "POST" ? { body: JSON.stringify(body || {}) } : {}),
+        signal: AbortSignal.timeout(9000),
+      });
+      const contentType = upstream.headers.get("content-type") || "";
+      if (upstream.status === 404 || !contentType.includes("application/json")) {
+        return { ok: false, status: upstream.status, data: null };
+      }
+      const data = await upstream.json().catch(() => null);
+      return { ok: upstream.ok, status: upstream.status, data };
+    } catch {
+      return null;
+    }
+  };
+
+  app.get("/api/iot/thingsboard/status", async (_req, res) => {
     const tb = resolveThingsBoardEndpoint();
+    if (tb.configured) {
+      return res.json({
+        configured: true,
+        integrationMode: tb.mode,
+        deviceIdentityModel: "per-installation",
+        host: tb.host,
+        secretEnvVar: tb.secretEnvVar,
+        browserStorageAllowed: false,
+        backendSource: "local-express",
+      });
+    }
+
+    // Fall back to live Cloudflare Worker so preview reflects production Worker secrets
+    const workerStatus = await proxyThingsBoardToWorker("/api/iot/thingsboard/status", "GET");
+    if (workerStatus?.data && typeof workerStatus.data === "object") {
+      return res.json({
+        ...workerStatus.data,
+        backendSource: "cloudflare-worker-proxy",
+      });
+    }
+
     return res.json({
-      configured: tb.configured,
-      integrationMode: "THINGSBOARD_CLOUD_HTTP_INTEGRATION",
+      configured: false,
+      integrationMode: tb.mode,
       deviceIdentityModel: "per-installation",
       host: tb.host,
-      secretEnvVar: "THINGSBOARD_HTTP_INTEGRATION_KEY",
+      secretEnvVar: tb.secretEnvVar,
       browserStorageAllowed: false,
+      backendSource: "local-express",
+      workerRouteMissing: workerStatus?.status === 404,
+      ...(tb.configError ? { configError: tb.configError } : {}),
     });
   });
 
@@ -675,56 +858,101 @@ app.use(cors({
     isTestEvent: boolean
   ) => {
     const tb = resolveThingsBoardEndpoint();
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+
     if (!tb.configured || !tb.endpoint) {
+      // Try live Cloudflare Worker proxy before reporting unconfigured
+      const workerPath = isTestEvent ? "/api/iot/thingsboard/test" : "/api/iot/thingsboard/telemetry";
+      const workerRes = await proxyThingsBoardToWorker(workerPath, "POST", body);
+      if (workerRes?.data && typeof workerRes.data === "object") {
+        return res.status(workerRes.status).json({
+          ...workerRes.data,
+          backendSource: "cloudflare-worker-proxy",
+        });
+      }
+
+      const workerMissing = workerRes?.status === 404;
       return res.status(503).json({
         ok: false,
         configured: false,
         status: "UNCONFIGURED",
-        error:
-          "ThingsBoard Cloud HTTP Integration is not configured on the server. Set THINGSBOARD_HTTP_INTEGRATION_KEY in Cloudflare Worker / server environment secrets.",
+        error: tb.configError
+          ? tb.configError
+          : workerMissing
+            ? "ThingsBoard bridge routes are not yet deployed on api.safetylink.online. Publish the updated Worker and ensure THINGSBOARD_HTTP_INTEGRATION_KEY (or THINGSBOARD_DEVICE_TOKEN) is set in Cloudflare Worker secrets."
+            : "ThingsBoard Cloud is not configured on the server. Set THINGSBOARD_HTTP_INTEGRATION_KEY (or THINGSBOARD_HTTP_INTEGRATION_URL / THINGSBOARD_DEVICE_TOKEN) in Cloudflare Worker / server environment secrets.",
       });
     }
 
-    const body = req.body && typeof req.body === "object" ? req.body : {};
     const rawInstallId = String(body.installationId || body.deviceId || body.nodeKey || "safetylink-web-node")
       .replace(/[^a-zA-Z0-9._-]/g, "")
       .slice(0, 64);
-    const deviceName = rawInstallId ? `SL-${rawInstallId}` : "SL-installation-default";
+    const deviceName = rawInstallId
+      ? rawInstallId.startsWith("SL-")
+        ? rawInstallId
+        : `SL-${rawInstallId}`
+      : "SL-installation-default";
 
-    const payload = {
+    const ts = Date.now();
+    const values: Record<string, string | number | boolean> = {
       deviceName,
       deviceType: "SafetyLinkInstallation",
-      ts: Date.now(),
       event: isTestEvent ? "connectivity_test" : String(body.event || "panic").slice(0, 48),
-      incidentId: body.incidentId ? String(body.incidentId).slice(0, 80) : undefined,
       orgId: String(body.orgId || "INDIVIDUAL").slice(0, 64),
       triggeredBy: String(body.triggeredBy || "SafetyLink Operator").slice(0, 80),
-      latitude: typeof body.lat === "number" && Number.isFinite(body.lat) ? body.lat : undefined,
-      longitude: typeof body.lng === "number" && Number.isFinite(body.lng) ? body.lng : undefined,
-      description: String(body.description || (isTestEvent ? "SafetyLink server-side ThingsBoard HTTP verification event" : "SafetyLink emergency telemetry")).slice(0, 240),
+      description: String(
+        body.description ||
+          (isTestEvent
+            ? "SafetyLink server-side ThingsBoard Cloud verification event"
+            : "SafetyLink emergency telemetry")
+      ).slice(0, 240),
       source: String(body.source || "SAFETYLINK_BACKEND_PROXY").slice(0, 64),
       isTest: isTestEvent,
     };
+    if (body.incidentId) values.incidentId = String(body.incidentId).slice(0, 80);
+    if (typeof body.lat === "number" && Number.isFinite(body.lat)) values.latitude = body.lat;
+    if (typeof body.lng === "number" && Number.isFinite(body.lng)) values.longitude = body.lng;
+
+    const payload =
+      tb.mode === "THINGSBOARD_CLOUD_DEVICE_TELEMETRY" ? { ts, values } : { ts, ...values };
+
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      "User-Agent": "SafetyLink-Core-ThingsBoard-Bridge/2.0",
+    };
+    if (tb.customHeaderName && tb.customHeaderValue) {
+      headers[tb.customHeaderName] = tb.customHeaderValue;
+    }
 
     try {
       const upstream = await fetch(tb.endpoint, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "User-Agent": "SafetyLink-Core-ThingsBoard-Bridge/1.1",
-        },
+        headers,
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(8000),
       });
 
       if (!upstream.ok) {
+        const rawDetail = (await upstream.text().catch(() => ""))
+          .replace(/<[^>]*>/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 180);
+        const hint =
+          upstream.status === 401 || upstream.status === 403
+            ? " Verify your ThingsBoard key/token or custom header."
+            : upstream.status === 404
+              ? " Verify the ThingsBoard Integration URL/key or Device Access Token and region (thingsboard.cloud vs eu.thingsboard.cloud)."
+              : "";
         return res.status(502).json({
           ok: false,
           configured: true,
           status: "UPSTREAM_REJECTED",
+          mode: tb.mode,
+          host: tb.host,
           upstreamStatus: upstream.status,
           deviceName,
-          error: `ThingsBoard Cloud HTTP Integration rejected event (HTTP ${upstream.status}).`,
+          error: `ThingsBoard Cloud rejected event (HTTP ${upstream.status})${rawDetail ? `: ${rawDetail}` : ""}.${hint}`,
         });
       }
 
@@ -732,17 +960,22 @@ app.use(cors({
         ok: true,
         configured: true,
         status: "DELIVERED",
+        mode: tb.mode,
+        host: tb.host,
         upstreamStatus: upstream.status,
         deviceName,
         deliveredAt: new Date().toISOString(),
+        backendSource: "local-express",
       });
     } catch (err: any) {
       return res.status(502).json({
         ok: false,
         configured: true,
         status: "NETWORK_ERROR",
+        mode: tb.mode,
+        host: tb.host,
         deviceName,
-        error: err?.message || "Failed reaching ThingsBoard Cloud HTTP Integration.",
+        error: err?.message || `Failed reaching ThingsBoard Cloud (${tb.host}).`,
       });
     }
   };
@@ -4563,6 +4796,7 @@ Rules:
   const GH_PUBLISH_BRANCH = "main";
   const GH_ALLOWED_WORKFLOWS = new Set([
     "build-apk.yml",
+    "build-apk-lite.yml",
     "build-electron.yml",
     "deploy-safetylink-web.yml",
     "deploy-worker.yml",
