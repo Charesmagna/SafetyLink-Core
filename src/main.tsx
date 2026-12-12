@@ -81,12 +81,10 @@ try {
   console.warn('DeepLinks init error:', e);
 }
 
-// Start Device Fleet Telemetry & Hardware Node Key Registration (Core build only)
-if (!isLiteBuild) {
-  import('./services/FleetService').then(({ startFleetTelemetry }) => {
-    startFleetTelemetry();
-  }).catch(() => {});
-}
+// Start Device Fleet Telemetry & Hardware Node Key Registration (Core + Lite builds)
+import('./services/FleetService').then(({ startFleetTelemetry }) => {
+  startFleetTelemetry();
+}).catch(() => {});
 
 // Check for updates immediately on every app open — runs before login
 import('./services/UpdateService').then(({ checkForUpdate }) => {

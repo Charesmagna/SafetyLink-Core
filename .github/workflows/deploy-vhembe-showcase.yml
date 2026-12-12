@@ -1,0 +1,102 @@
+name: Deploy Vhembe Digital Showcase (Isolated)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'showcase/vhembe-digital/**'
+      - '.github/workflows/deploy-vhembe-showcase.yml'
+  workflow_dispatch:
+    inputs:
+      project_name:
+        description: 'Cloudflare Pages project name (isolated from safetylink-online)'
+        required: false
+        default: 'vhembe-digital-showcase'
+      custom_domain:
+        description: 'Temporary showcase subdomain'
+        required: false
+        default: 'vhembedigital.safetylink.online'
+
+jobs:
+  deploy-showcase:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CF_PAGES_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: d089bef8b0b58c5d9506b512ec2f63dc
+      CLOUDFLARE_ZONE_ID: 2cf6ad4361012c2aba768b1f0cb97770
+      PAGES_PROJECT: ${{ github.event.inputs.project_name || 'vhembe-digital-showcase' }}
+      CUSTOM_DOMAIN: ${{ github.event.inputs.custom_domain || 'vhembedigital.safetylink.online' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Guard against accidentally targeting production SafetyLink project or domain
+        run: |
+          if [ "$PAGES_PROJECT" = "safetylink-online" ] || [ "$PAGES_PROJECT" = "safetylink-core" ]; then
+            echo "Refusing to overwrite production SafetyLink project ($PAGES_PROJECT)."
+            exit 1
+          fi
+          if [ "$CUSTOM_DOMAIN" = "safetylink.online" ] || [ "$CUSTOM_DOMAIN" = "www.safetylink.online" ] || [ "$CUSTOM_DOMAIN" = "api.safetylink.online" ] || [ "$CUSTOM_DOMAIN" = "download.safetylink.online" ]; then
+            echo "Refusing to bind production SafetyLink hostname ($CUSTOM_DOMAIN)."
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install showcase dependencies
+        working-directory: showcase/vhembe-digital
+        run: npm install
+
+      - name: Build Vhembe Digital showcase
+        working-directory: showcase/vhembe-digital
+        run: npm run build
+
+      - name: Install Wrangler
+        run: npm install -g wrangler@3
+
+      - name: Ensure isolated Cloudflare Pages project exists
+        run: |
+          wrangler pages project create "$PAGES_PROJECT" --production-branch=main || true
+
+      - name: Deploy showcase to isolated Cloudflare Pages project
+        run: |
+          wrangler pages deploy showcase/vhembe-digital/dist \
+            --project-name="$PAGES_PROJECT" \
+            --branch=main \
+            --commit-dirty=true
+
+      - name: Bind custom subdomain to isolated Cloudflare Pages project
+        env:
+          CF_DNS_FALLBACK: ${{ secrets.CF_DNS_TOKEN || secrets.CF_WORKERS_TOKEN || secrets.CF_PAGES_TOKEN }}
+        run: |
+          # 1. Attach custom domain to the isolated Cloudflare Pages project (idempotent)
+          curl -sS -X POST \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${PAGES_PROJECT}/domains" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data "{\"name\":\"${CUSTOM_DOMAIN}\"}" | jq -c '{success, domain: .result.name, status: .result.status, errors: [.errors[]?.message]}' || true
+
+          # 2. Upsert proxied CNAME record pointing ONLY vhembedigital.safetylink.online -> vhembe-digital-showcase.pages.dev
+          if [ -n "$CF_DNS_FALLBACK" ]; then
+            TARGET="${PAGES_PROJECT}.pages.dev"
+            EXISTING_ID=$(curl -sS \
+              "https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/dns_records?type=CNAME&name=${CUSTOM_DOMAIN}" \
+              -H "Authorization: Bearer ${CF_DNS_FALLBACK}" | jq -r '.result[0].id // empty')
+            PAYLOAD="{\"type\":\"CNAME\",\"name\":\"${CUSTOM_DOMAIN}\",\"content\":\"${TARGET}\",\"ttl\":1,\"proxied\":true}"
+            if [ -n "$EXISTING_ID" ]; then
+              curl -sS -X PUT \
+                "https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/dns_records/${EXISTING_ID}" \
+                -H "Authorization: Bearer ${CF_DNS_FALLBACK}" \
+                -H "Content-Type: application/json" \
+                --data "$PAYLOAD" | jq -c '{dns_updated: .success, name: .result.name, content: .result.content, errors: [.errors[]?.message]}' || true
+            else
+              curl -sS -X POST \
+                "https://api.cloudflare.com/client/v4/zones/${CLOUDFLARE_ZONE_ID}/dns_records" \
+                -H "Authorization: Bearer ${CF_DNS_FALLBACK}" \
+                -H "Content-Type: application/json" \
+                --data "$PAYLOAD" | jq -c '{dns_created: .success, name: .result.name, content: .result.content, errors: [.errors[]?.message]}' || true
+            fi
+          fi
+          echo "::notice::Vhembe Digital showcase live at https://${CUSTOM_DOMAIN} (preview: https://${PAGES_PROJECT}.pages.dev)"

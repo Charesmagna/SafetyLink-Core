@@ -28,7 +28,10 @@ export async function adminSummary(db: any) {
     activeLast30Days: (await count('SELECT COUNT(*) AS n FROM users WHERE last_seen > ?', now - 30 * day)) || (await count('SELECT COUNT(*) AS n FROM sl_profiles WHERE updated_at > ?', now - 30 * day)),
     failedLogins24h: await count('SELECT COUNT(*) AS n FROM login_attempts WHERE ok = 0 AND created_at > ?', now - day),
     contacts: await count('SELECT COUNT(*) AS n FROM sl_contacts'),
-    devicesRegistered: await count('SELECT COUNT(DISTINCT phone) AS n FROM sl_device_tokens'),
+    devicesRegistered:
+      (await count('SELECT COUNT(DISTINCT phone) AS n FROM sl_device_tokens')) +
+      (await count('SELECT COUNT(*) AS n FROM fleet_devices')),
+    fleetDevices: await count('SELECT COUNT(*) AS n FROM fleet_devices'),
     panicsLast30Days: (await count('SELECT COUNT(*) AS n FROM incidents WHERE created_at > ?', now - 30 * day)) + (await count('SELECT COUNT(*) AS n FROM sl_pcm_events WHERE received_at > ?', now - 30 * day)),
     versionsBreakdown: versionRows?.results || [],
   };

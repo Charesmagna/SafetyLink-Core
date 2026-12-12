@@ -3,6 +3,9 @@ name: Deploy safetylink.online
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'showcase/**'
+      - '.github/workflows/deploy-vhembe-showcase.yml'
   workflow_dispatch:
 
 jobs:

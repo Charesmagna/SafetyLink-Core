@@ -2618,6 +2618,335 @@ app.post('/api/user/heartbeat', async (c) => {
   return c.json({ ok: true });
 });
 
+// ── GLOBAL DEVICE FLEET REGISTRY & HEARTBEAT (D1 Persistent) ─────────────────
+let fleetTableReady = false;
+async function ensureFleetDevicesTable(db: D1Database | undefined): Promise<void> {
+  if (!db || fleetTableReady) return;
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS fleet_devices (
+        node_key TEXT PRIMARY KEY,
+        platform TEXT NOT NULL DEFAULT 'web_pwa',
+        app_version TEXT NOT NULL DEFAULT '1.1.x',
+        device_model TEXT,
+        customer_email TEXT,
+        customer_name TEXT,
+        customer_phone TEXT,
+        org_code TEXT,
+        first_installed_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        ip_address TEXT,
+        user_agent TEXT,
+        status TEXT NOT NULL DEFAULT 'active'
+      )`
+    )
+    .run()
+    .catch(() => {});
+  fleetTableReady = true;
+}
+
+async function isSuperAdminRequest(env: Env, req: Request): Promise<boolean> {
+  if (await adminAuthorised(env, req)) return true;
+  const auth = req.headers.get('Authorization') || '';
+  if (auth.startsWith('Bearer ')) {
+    const payload = await verifyToken(env, auth.slice(7));
+    if (payload && String(payload.orgId || '').toUpperCase() === 'SL-ADMIN-0000') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeFleetPhone(raw: unknown): string {
+  const digits = String(raw || '').replace(/[^0-9]/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('27') && digits.length === 11) return '0' + digits.slice(2);
+  if (digits.length === 9 && /^[678]/.test(digits)) return '0' + digits;
+  return digits;
+}
+
+function inferPlatformFromMeta(platform: string | null | undefined, deviceModel: string | null | undefined, userAgent: string | null | undefined): string {
+  if (platform && platform.trim()) return platform.trim().slice(0, 40);
+  const combined = `${deviceModel || ''} ${userAgent || ''}`.toLowerCase();
+  if (combined.includes('electron') || combined.includes('windows') || combined.includes('win32') || combined.includes('win64')) return 'windows_exe';
+  if (combined.includes('android') || combined.includes('samsung') || combined.includes('huawei') || combined.includes('xiaomi') || combined.includes('oppo') || combined.includes('tecno') || combined.includes('mobile')) return 'android_apk';
+  if (combined.includes('iphone') || combined.includes('ipad') || combined.includes('ios')) return 'ios_app';
+  return 'web_pwa';
+}
+
+function computeFleetStatus(isoTs: string): 'online' | 'active' | 'idle' {
+  const ms = Date.parse(isoTs);
+  if (!Number.isFinite(ms)) return 'idle';
+  const age = Date.now() - ms;
+  if (age <= 15 * 60 * 1000) return 'online';
+  if (age <= 7 * 24 * 60 * 60 * 1000) return 'active';
+  return 'idle';
+}
+
+app.post('/api/fleet/register', async (c) => {
+  try {
+    if (!c.env.DB) return c.json({ error: 'database unavailable' }, 503);
+    await ensureFleetDevicesTable(c.env.DB);
+    const body = (await c.req.json().catch(() => ({}))) as any;
+    const nodeKey = String(body.nodeKey || '').trim().slice(0, 120);
+    if (!nodeKey) return c.json({ error: 'nodeKey required' }, 400);
+
+    const now = new Date().toISOString();
+    const platform = inferPlatformFromMeta(body.platform, body.deviceModel, body.userAgent);
+    const appVersion = String(body.appVersion || '1.1.x').trim().slice(0, 48);
+    const deviceModel = body.deviceModel ? String(body.deviceModel).trim().slice(0, 120) : null;
+    const customerEmail = body.customerEmail ? String(body.customerEmail).trim().slice(0, 160) : null;
+    const customerName = body.customerName ? String(body.customerName).trim().slice(0, 120) : null;
+    const customerPhone = body.customerPhone ? String(body.customerPhone).trim().slice(0, 40) : null;
+    const orgCode = body.orgCode ? String(body.orgCode).trim().slice(0, 64) : null;
+    const firstInstalledAt = body.firstInstalledAt ? String(body.firstInstalledAt).trim().slice(0, 64) : now;
+    const userAgent = body.userAgent ? String(body.userAgent).trim().slice(0, 240) : (c.req.header('User-Agent') || '').slice(0, 240);
+    const ipAddress = (c.req.header('CF-Connecting-IP') || '').slice(0, 64);
+
+    await c.env.DB.prepare(
+      `INSERT INTO fleet_devices (
+         node_key, platform, app_version, device_model,
+         customer_email, customer_name, customer_phone, org_code,
+         first_installed_at, last_seen_at, ip_address, user_agent, status
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online')
+       ON CONFLICT(node_key) DO UPDATE SET
+         platform = excluded.platform,
+         app_version = excluded.app_version,
+         device_model = COALESCE(excluded.device_model, fleet_devices.device_model),
+         customer_email = COALESCE(excluded.customer_email, fleet_devices.customer_email),
+         customer_name = COALESCE(excluded.customer_name, fleet_devices.customer_name),
+         customer_phone = COALESCE(excluded.customer_phone, fleet_devices.customer_phone),
+         org_code = COALESCE(excluded.org_code, fleet_devices.org_code),
+         last_seen_at = excluded.last_seen_at,
+         ip_address = COALESCE(excluded.ip_address, fleet_devices.ip_address),
+         user_agent = COALESCE(excluded.user_agent, fleet_devices.user_agent),
+         status = 'online'`
+    )
+      .bind(
+        nodeKey,
+        platform,
+        appVersion,
+        deviceModel,
+        customerEmail,
+        customerName,
+        customerPhone,
+        orgCode,
+        firstInstalledAt,
+        now,
+        ipAddress || null,
+        userAgent || null
+      )
+      .run();
+
+    return c.json({ success: true, nodeKey, status: 'registered', persisted: 'd1', timestamp: now });
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'Fleet registration failed' }, 500);
+  }
+});
+
+app.post('/api/fleet/heartbeat', async (c) => {
+  try {
+    if (!c.env.DB) return c.json({ error: 'database unavailable' }, 503);
+    await ensureFleetDevicesTable(c.env.DB);
+    const body = (await c.req.json().catch(() => ({}))) as any;
+    const nodeKey = String(body.nodeKey || '').trim().slice(0, 120);
+    if (!nodeKey) return c.json({ error: 'nodeKey required' }, 400);
+
+    const now = new Date().toISOString();
+    const platform = inferPlatformFromMeta(body.platform, body.deviceModel, body.userAgent);
+    const appVersion = String(body.appVersion || '1.1.x').trim().slice(0, 48);
+    const deviceModel = body.deviceModel ? String(body.deviceModel).trim().slice(0, 120) : null;
+    const customerEmail = body.customerEmail ? String(body.customerEmail).trim().slice(0, 160) : null;
+    const customerName = body.customerName ? String(body.customerName).trim().slice(0, 120) : null;
+    const customerPhone = body.customerPhone ? String(body.customerPhone).trim().slice(0, 40) : null;
+    const orgCode = body.orgCode ? String(body.orgCode).trim().slice(0, 64) : null;
+    const userAgent = body.userAgent ? String(body.userAgent).trim().slice(0, 240) : (c.req.header('User-Agent') || '').slice(0, 240);
+    const ipAddress = (c.req.header('CF-Connecting-IP') || '').slice(0, 64);
+
+    // Upsert so heartbeats from devices that booted offline still create a permanent record
+    await c.env.DB.prepare(
+      `INSERT INTO fleet_devices (
+         node_key, platform, app_version, device_model,
+         customer_email, customer_name, customer_phone, org_code,
+         first_installed_at, last_seen_at, ip_address, user_agent, status
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'online')
+       ON CONFLICT(node_key) DO UPDATE SET
+         platform = COALESCE(excluded.platform, fleet_devices.platform),
+         app_version = COALESCE(excluded.app_version, fleet_devices.app_version),
+         device_model = COALESCE(excluded.device_model, fleet_devices.device_model),
+         customer_email = COALESCE(excluded.customer_email, fleet_devices.customer_email),
+         customer_name = COALESCE(excluded.customer_name, fleet_devices.customer_name),
+         customer_phone = COALESCE(excluded.customer_phone, fleet_devices.customer_phone),
+         org_code = COALESCE(excluded.org_code, fleet_devices.org_code),
+         last_seen_at = excluded.last_seen_at,
+         ip_address = COALESCE(excluded.ip_address, fleet_devices.ip_address),
+         user_agent = COALESCE(excluded.user_agent, fleet_devices.user_agent),
+         status = 'online'`
+    )
+      .bind(
+        nodeKey,
+        platform,
+        appVersion,
+        deviceModel,
+        customerEmail,
+        customerName,
+        customerPhone,
+        orgCode,
+        now,
+        now,
+        ipAddress || null,
+        userAgent || null
+      )
+      .run();
+
+    return c.json({ success: true, timestamp: now });
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'Fleet heartbeat failed' }, 500);
+  }
+});
+
+app.get('/api/fleet/devices', async (c) => {
+  try {
+    if (!c.env.DB) return c.json({ error: 'database unavailable' }, 503);
+    if (!(await isSuperAdminRequest(c.env, c.req.raw))) {
+      return c.json({ error: 'Unauthorised' }, 401);
+    }
+    await ensureFleetDevicesTable(c.env.DB);
+
+    const [fleetRes, tokensRes, usersRes, profilesRes] = await Promise.all([
+      c.env.DB.prepare('SELECT * FROM fleet_devices ORDER BY last_seen_at DESC LIMIT 1000')
+        .all()
+        .catch(() => ({ results: [] })),
+      c.env.DB.prepare(
+        `SELECT phone, COUNT(*) AS token_count, MIN(updated_at) AS first_seen, MAX(updated_at) AS last_seen
+           FROM sl_device_tokens GROUP BY phone ORDER BY last_seen DESC LIMIT 1000`
+      )
+        .all()
+        .catch(() => ({ results: [] })),
+      c.env.DB.prepare(
+        `SELECT id, username, email, phone, org_id, app_version, device_model, last_seen, created_at
+           FROM users ORDER BY COALESCE(last_seen, created_at) DESC LIMIT 1000`
+      )
+        .all()
+        .catch(() => ({ results: [] })),
+      c.env.DB.prepare('SELECT phone, name, updated_at FROM sl_profiles LIMIT 1000')
+        .all()
+        .catch(() => ({ results: [] })),
+    ]);
+
+    const profileNameByPhone = new Map<string, string>();
+    for (const p of (profilesRes?.results ?? []) as any[]) {
+      const k = normalizeFleetPhone(p.phone);
+      if (k && p.name) profileNameByPhone.set(k, String(p.name));
+    }
+
+    const userByPhone = new Map<string, any>();
+    for (const u of (usersRes?.results ?? []) as any[]) {
+      const k = normalizeFleetPhone(u.phone);
+      if (k) userByPhone.set(k, u);
+    }
+
+    const devices: any[] = [];
+    const seenPhones = new Set<string>();
+    const seenEmails = new Set<string>();
+
+    // 1. Live Fleet Registry records (direct APK / Lite / EXE / Web heartbeats)
+    for (const row of (fleetRes?.results ?? []) as any[]) {
+      const lastSeen = String(row.last_seen_at || row.first_installed_at || new Date().toISOString());
+      const pKey = normalizeFleetPhone(row.customer_phone);
+      const eKey = String(row.customer_email || '').trim().toLowerCase();
+      if (pKey) seenPhones.add(pKey);
+      if (eKey) seenEmails.add(eKey);
+      devices.push({
+        node_key: String(row.node_key),
+        platform: String(row.platform || 'web_pwa'),
+        app_version: String(row.app_version || '1.1.x'),
+        device_model: row.device_model || null,
+        customer_email: row.customer_email || null,
+        customer_name: row.customer_name || (pKey ? profileNameByPhone.get(pKey) || null : null),
+        customer_phone: row.customer_phone || null,
+        org_code: row.org_code || null,
+        first_installed_at: String(row.first_installed_at || lastSeen),
+        last_seen_at: lastSeen,
+        status: computeFleetStatus(lastSeen),
+        source: 'fleet_heartbeat',
+      });
+    }
+
+    // 2. Previously installed Android/FCM devices recorded in sl_device_tokens (even on older APK builds)
+    for (const t of (tokensRes?.results ?? []) as any[]) {
+      const pKey = normalizeFleetPhone(t.phone);
+      if (!pKey || seenPhones.has(pKey)) continue;
+      seenPhones.add(pKey);
+      const linkedUser = userByPhone.get(pKey);
+      if (linkedUser?.email) seenEmails.add(String(linkedUser.email).trim().toLowerCase());
+      const lastMs = Number(t.last_seen || linkedUser?.last_seen || Date.now());
+      const firstMs = Number(t.first_seen || linkedUser?.created_at || lastMs);
+      const lastIso = new Date(lastMs).toISOString();
+      const firstIso = new Date(firstMs).toISOString();
+      devices.push({
+        node_key: `FCM-APP-${pKey.slice(-6)}`,
+        platform: inferPlatformFromMeta(null, linkedUser?.device_model, 'android'),
+        app_version: String(linkedUser?.app_version || 'Legacy APK'),
+        device_model: linkedUser?.device_model || `Android App (${Number(t.token_count || 1)} token${Number(t.token_count || 1) === 1 ? '' : 's'})`,
+        customer_email: linkedUser?.email || null,
+        customer_name: profileNameByPhone.get(pKey) || linkedUser?.username || null,
+        customer_phone: String(t.phone || ''),
+        org_code: linkedUser?.org_id || null,
+        first_installed_at: firstIso,
+        last_seen_at: lastIso,
+        status: computeFleetStatus(lastIso),
+        source: 'fcm_token',
+      });
+    }
+
+    // 3. Previously installed user accounts with app telemetry in D1 users table
+    for (const u of (usersRes?.results ?? []) as any[]) {
+      const pKey = normalizeFleetPhone(u.phone);
+      const eKey = String(u.email || '').trim().toLowerCase();
+      if ((pKey && seenPhones.has(pKey)) || (eKey && seenEmails.has(eKey))) continue;
+      if (!u.last_seen && !u.app_version && !u.device_model) continue;
+      if (pKey) seenPhones.add(pKey);
+      if (eKey) seenEmails.add(eKey);
+      const lastMs = Number(u.last_seen || u.created_at || Date.now());
+      const firstMs = Number(u.created_at || lastMs);
+      const lastIso = new Date(lastMs).toISOString();
+      const firstIso = new Date(firstMs).toISOString();
+      devices.push({
+        node_key: `USER-NODE-${String(u.id || '').slice(0, 12).toUpperCase()}`,
+        platform: inferPlatformFromMeta(null, u.device_model, null),
+        app_version: String(u.app_version || 'Legacy Install'),
+        device_model: u.device_model || 'Registered Client Device',
+        customer_email: u.email || null,
+        customer_name: u.username || (pKey ? profileNameByPhone.get(pKey) || null : null),
+        customer_phone: u.phone || null,
+        org_code: u.org_id || null,
+        first_installed_at: firstIso,
+        last_seen_at: lastIso,
+        status: computeFleetStatus(lastIso),
+        source: 'account_telemetry',
+      });
+    }
+
+    devices.sort((a, b) => Date.parse(b.last_seen_at || '0') - Date.parse(a.last_seen_at || '0'));
+
+    const summary = {
+      total: devices.length,
+      online: devices.filter((d) => d.status === 'online').length,
+      active: devices.filter((d) => d.status === 'online' || d.status === 'active').length,
+      android: devices.filter((d) => String(d.platform).includes('android')).length,
+      windows: devices.filter((d) => String(d.platform).includes('windows')).length,
+      web: devices.filter((d) => String(d.platform).includes('web')).length,
+      liveFleetCount: devices.filter((d) => d.source === 'fleet_heartbeat').length,
+      recoveredLegacyCount: devices.filter((d) => d.source !== 'fleet_heartbeat').length,
+    };
+
+    return c.json({ success: true, count: devices.length, summary, devices });
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'Failed to load fleet devices' }, 500);
+  }
+});
+
 // ── APP VERSION POLICY (Minimum Version Gate) ─────────────────────────────────
 app.get('/api/app/version-policy', async (c) => {
   const row: any = await c.env.DB?.prepare("SELECT value FROM app_config WHERE key = 'min_supported_version'").first().catch(() => null);

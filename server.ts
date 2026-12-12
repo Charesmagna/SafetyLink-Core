@@ -1664,22 +1664,80 @@ Rules:
     }
   });
 
-  // Fleet list for Admin Dashboard
-  app.get("/api/fleet/devices", async (_req, res) => {
+  // Fleet list for Admin Dashboard — merges live production D1 fleet with local dev records
+  app.get("/api/fleet/devices", async (req, res) => {
     try {
-      let devices: any[] = [];
+      const prodDevices: any[] = [];
+      let prodSource: "production_d1" | "pending_worker_deploy" | "unauthorized" | "offline" = "offline";
+      let prodSummary: any = null;
+
+      const prodAuthHeader =
+        String(req.headers["x-prod-authorization"] || "").trim() ||
+        String(req.headers["authorization"] || "").trim();
+
+      if (prodAuthHeader) {
+        for (const origin of ["https://api.safetylink.online", "https://safetylink-api.tshilidzi-mukwevho54.workers.dev"]) {
+          try {
+            const upstream = await fetch(`${origin}/api/fleet/devices`, {
+              headers: { Authorization: prodAuthHeader, Accept: "application/json" },
+              signal: AbortSignal.timeout(8000),
+            });
+            if (upstream.status === 404) {
+              prodSource = "pending_worker_deploy";
+              break;
+            }
+            if (upstream.status === 401 || upstream.status === 403) {
+              prodSource = "unauthorized";
+              continue;
+            }
+            if (upstream.ok) {
+              const data: any = await upstream.json().catch(() => ({}));
+              if (Array.isArray(data.devices)) {
+                prodDevices.push(...data.devices);
+                prodSummary = data.summary || null;
+                prodSource = "production_d1";
+                break;
+              }
+            }
+          } catch {
+            // Try fallback origin
+          }
+        }
+      }
+
+      let localDevices: any[] = [];
       try {
         const result = await db.execute("SELECT * FROM fleet_devices ORDER BY last_seen_at DESC");
-        devices = result.rows as any[];
+        localDevices = result.rows as any[];
       } catch {
-        devices = readPersistentJSON(FLEET_BACKUP_FILE, []);
+        localDevices = readPersistentJSON(FLEET_BACKUP_FILE, []);
+      }
+      if (!localDevices || localDevices.length === 0) {
+        localDevices = readPersistentJSON(FLEET_BACKUP_FILE, []);
       }
 
-      if (!devices || devices.length === 0) {
-        devices = readPersistentJSON(FLEET_BACKUP_FILE, []);
+      const mergedByKey = new Map<string, any>();
+      for (const d of prodDevices) {
+        if (d?.node_key) mergedByKey.set(String(d.node_key), d);
+      }
+      for (const d of localDevices) {
+        const key = String(d?.node_key || "");
+        if (key && !mergedByKey.has(key)) {
+          mergedByKey.set(key, { ...d, source: d.source || "local_server" });
+        }
       }
 
-      res.json({ success: true, count: devices.length, devices });
+      const devices = Array.from(mergedByKey.values()).sort(
+        (a, b) => Date.parse(b.last_seen_at || "0") - Date.parse(a.last_seen_at || "0")
+      );
+
+      res.json({
+        success: true,
+        count: devices.length,
+        prodSource,
+        summary: prodSummary,
+        devices,
+      });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -4799,6 +4857,7 @@ Rules:
     "build-apk-lite.yml",
     "build-electron.yml",
     "deploy-safetylink-web.yml",
+    "deploy-vhembe-showcase.yml",
     "deploy-worker.yml",
     "test-fcm-auth.yml",
     "test-sms-gateway.yml",

@@ -275,13 +275,26 @@ export const AdminPanel: React.FC = () => {
       // Always try /api/admin/login first — it verifies against BOTH local config and live production api.safetylink.online
       const loginRes = await fetch('/api/admin/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify({ email: 'safetylink', password: adminPassInput }),
       });
+      const contentType = (loginRes.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('application/json')) {
+        setAdminAuthError(
+          'Local API server returned HTML instead of JSON (preview session or server just restarted). Refresh this page and try again.'
+        );
+        return;
+      }
       const loginData = await loginRes.json().catch(() => ({}));
       const unlockedToken = loginData?.localToken || loginData?.token;
       if (loginRes.ok && unlockedToken) {
         setAdminBearerToken(unlockedToken);
+        if (loginData?.token) {
+          useAppStore.setState({ token: loginData.token, localAdminToken: unlockedToken });
+        } else {
+          useAppStore.setState({ localAdminToken: unlockedToken });
+        }
         setAdminPassInput('');
         await checkAdminAuthStatus();
         addToast('Super Admin server session unlocked.', 'success');
@@ -3261,7 +3274,10 @@ export const AdminPanel: React.FC = () => {
         {/* TAB 7: FLEET & UPDATES */}
         {activeTab === 'FLEET' && (
           <div className="space-y-6 animate-fadeIn text-left">
-            <FleetMonitor />
+            <FleetMonitor
+              authToken={useAppStore.getState().token || adminBearerToken}
+              localToken={adminBearerToken}
+            />
           </div>
         )}
 
