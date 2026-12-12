@@ -4868,7 +4868,6 @@ Rules:
     ".git",
     ".vite",
     ".aistudio",
-    "data",
     ".wrangler",
     ".gradle",
     ".kotlin",
@@ -4887,6 +4886,7 @@ Rules:
 
   const isSafePublishRelativePath = (relPosix: string): boolean => {
     if (!relPosix || relPosix.startsWith("/") || relPosix.includes("..")) return false;
+    if (relPosix === "data" || relPosix.startsWith("data/")) return false;
     const segments = relPosix.split("/");
     for (const seg of segments) {
       if (!seg || seg === "." || seg === "..") return false;
@@ -4923,7 +4923,7 @@ Rules:
         const relPosix = path.relative(rootDir, full).split(path.sep).join("/");
         if (entry.isDirectory()) {
           if (GH_EXCLUDED_DIRS.has(entry.name)) continue;
-          if (relPosix === "android/app/src/main/assets/public") continue;
+          if (relPosix === "data" || relPosix === "android/app/src/main/assets/public") continue;
           walk(full);
         } else if (entry.isFile()) {
           if (!isSafePublishRelativePath(relPosix)) continue;
